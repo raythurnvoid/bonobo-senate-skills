@@ -159,28 +159,20 @@ Move files and folders to Trash, like `rm -r` with several paths.
 
 ## Trash (`files/trash/list`)
 
-List what is in Trash, newest delete first.
+List the Trash of one folder, newest delete first, like Open Trash on a folder in the app.
 
-- Body: `{ areaNodeId?, folderNodeId?, cursor?, limit? }`, with at most one of `areaNodeId` and `folderNodeId`. `limit` is 1 to 100 (default 100). While `cursor` in the answer is not `null`, call again with it.
+- Body: `{ folderNodeId?, all?, cursor?, limit? }`. `limit` is 1 to 100 (default 100). While `cursor` in the answer is not `null`, call again with it.
 - It needs `files:list`. A personal key works, and so does a key bound to a service account: that key acts as the account and sees only what the account may open. A guest gets 403.
-- An area is the open part of the workspace (`areaNodeId` missing or `null`) or one restricted folder (its node ID). `files/trash/areas` lists the areas you can open. A restricted folder shows in the area above it, and what is inside it shows only in its own area. A restricted folder you cannot open shows as a locked item; its area answers 403. A missing area answers 404, and a node that is not a restricted folder answers 400.
-- Success: `{ items: [{ path, name, kind, nodeId, contentType, updatedAt, size, locked, archiveOperationId, operationAt, changedBy, top }], cursor, isDone }`.
-- An area lists what the app Trash shows: the items whose folder was not deleted with them, so `top` is `true` there. Inside one delete they come by path, A to Z. To see the items inside a deleted folder, list that folder with `folderNodeId`.
+- Without `folderNodeId` it lists the Trash of the workspace root. With it, the Trash of that folder: the deleted items whose folder is that folder. The folder must be live. A folder in Trash answers 409 `folder_in_trash`: restore it first. A folder you cannot open answers 403, a missing one 404, and a file 400.
+- An item stays in the Trash of the folder it was in when it was deleted, also after that folder is renamed or moved. A new folder at the old path has its own, empty Trash.
+- Success: `{ items: [{ path, name, kind, nodeId, contentType, updatedAt, size, locked, archiveOperationId, operationAt, changedBy, top }], cursor, isDone }`. `path` is the item's path under its folder today. `top` is always `true`.
+- A folder lists only the items whose own folder was not deleted with them. Inside one delete they come by path, A to Z. To see what is inside a deleted folder, restore the folder.
+- An item you cannot open is a locked row: `path` and `changedBy` are `null`, the other fields stay.
+- `all: true` lists every deleted item of the workspace, with the path each item had when it was deleted. Only the organization owner's personal key may use it; any other key gets 403. Send `all` or `folderNodeId`, not both.
 - `archiveOperationId` names one delete. Restoring a folder brings back only its descendants with the same id. Other items from that delete stay in Trash. `operationAt` is when that delete happened.
-- `changedBy` is the user ID of who last changed the item, usually who deleted it. It is `null` for a locked item.
-- `folderNodeId` lists only the deleted items directly inside one folder. Use it when you can open a folder but not its area, for example when an account key has a grant on one folder. The folder may itself be in Trash, so you can walk into a deleted folder. A folder you cannot open answers 403, a missing one 404, and a file 400. Here `top: true` means the item was deleted by another delete than the folder.
-- An account key with only folder grants gets 403 for the open area. Use `files/trash/areas` or `folderNodeId` instead.
-- Plugin frames and runs also work with `workspace.files.read` and applied personal file consent. Whole workspace View or Edit opens the open area. Folder consent opens that folder, including one that later went to Trash. Restore an item before selecting it as new plugin consent. Restricted folders need separate consent. A file-only choice adds no parent access or area. Guests and scheduled runs are refused; scheduled runs get `Scheduled plugin runs cannot use Trash yet.`. Service grants are refused. Plugins see `changedBy` too.
-- A bad or old cursor, or a different active Move view, answers 400 with `errorCode: "invalid_cursor"`. Start again without a cursor.
-
-## Trash areas (`files/trash/areas`)
-
-List the Trash areas you can open, to pick an `areaNodeId` for `files/trash/list`.
-
-- Body: `{ cursor?, limit? }`. `limit` is 1 to 100 (default 100). While `cursor` in the answer is not `null`, call again with it.
-- It needs `files:list`. A personal key works, and so does a key bound to a service account: its areas are the restricted folders shared with the account or its role. A guest gets 403.
-- Success: `{ areas: [{ areaNodeId, path }], cursor, isDone }`. The first page starts with the open part of the workspace (`areaNodeId: null`, `path: "/"`) when the key can open the workspace root. Then come the restricted folders you can open, by path. A restricted folder in Trash is not an area.
-- Plugin frames and runs page eligible consents in consent order. Applied Whole workspace View or Edit adds `{ areaNodeId: null, path: "/" }` in that page; it need not come first. Their list may include folders that became ordinary or entered Trash while the access update is pending. Use a returned folder ID as `folderNodeId` to list an ordinary folder's deleted children; a non-null `areaNodeId` still means a restricted area. The same capability and guest/scheduled-run rules as Trash list apply.
+- `changedBy` is the user ID of who last changed the item, usually who deleted it.
+- Plugin frames and runs also work with `workspace.files.read` and applied personal file consent. Guests and scheduled runs are refused; scheduled runs get `Scheduled plugin runs cannot use Trash yet.`. Service grants are refused. Plugins never get `all`.
+- `areaNodeId` was removed: it answers 400. `files/trash/areas` answers 410 `gone`.
 - A bad or old cursor, or a different active Move view, answers 400 with `errorCode: "invalid_cursor"`. Start again without a cursor.
 
 ## Restore (`files/restore`)
@@ -193,7 +185,7 @@ This section is for keys. A plugin run with `workspace.files.restore` can restor
 - `nodes` picks items from `files/trash/list` instead of paths: `[{ nodeId, archiveOperationId }]`, 1 to 100, with no repeated `nodeId`. Use it when several deleted items have one path. Send `paths` or `nodes`, not both.
 - `dryRun: true` says what the restore would do and changes nothing: no file comes back and no job is saved. Send no `requestId`. Success: `{ dryRun: true, complete, refused, jobs }`, where each job has the `jobs/get` fields without `jobId` and `refusedCursor`, plus `hasMoreItems`. `hasMoreItems: true` means the job would rename or skip more items than its `renamed` and `refused` lists show. `complete: false` means a big delete did not finish in the preview, so its later results are not known.
 - A personal key works, and so does a key bound to a service account: that key acts as the account in every step, so it brings back only what the account may change.
-- Each path or node brings back that item and only its descendants with the same `archiveOperationId`. A file comes back alone. Other items from that delete stay in Trash. A descendant from another delete also stays in Trash. Each item comes back at the path it had when it moved to Trash, like `mkdir -p`. When a folder on that path is gone, renamed, or still in Trash, the restore creates a new folder there. A renamed folder keeps its new name, and an old folder in Trash stays there. A file where a folder should be refuses the restore with `file_in_the_way`.
+- Each path or node brings back that item and only its descendants with the same `archiveOperationId`. A file comes back alone. Other items from that delete stay in Trash. A descendant from another delete also stays in Trash. Each item comes back into the folder it was in when it was deleted, under that folder's name today. A restore never creates a folder. When that folder is still in Trash, the item is refused with `parent_in_trash` and `parentId` (the folder's node ID): restore the folder first. Selecting the folder in the same call works too, when the item went to Trash with it.
 - Selecting a folder and an item inside it restores each item once. There is still one job per delete id. A job refusal names every original selection from that delete, including a covered child. It never adds unselected items. A retry keeps the original selections and answer.
 - `onConflict` says what happens when an item with the same name is already there: `keep_both` (the default) restores it with a new name such as `notes-2.md`, and `skip` leaves it deleted. `jobs/get` names each item that got a new name or stayed deleted. A job stops with a message when Keep both finds no free name.
 - Success: `{ jobIds, isDone, refused }`, where each refused item is `{ path, message, errorCode }` or, for `nodes`, `{ nodeId, path, message, errorCode }`. There is one job for each `delete` call the paths or nodes came from. Read each one with `jobs/get` (it needs `files:list`), also when `isDone` is `true`, because only the job names the items that came back with a new name or stayed in the Trash.
