@@ -39,6 +39,11 @@ Files:
   download <folder> --to <dir> [--resume]
                                   Copy the folder contents. Keep existing local files and record failures.
   download-status --to <dir>      Show the last download checkpoint. Works offline.
+  sync <folder> --to <dir> [--exclude <name>]... [--device <name>]
+                                  Make the local folder equal to the workspace folder, once. Run it again for new
+                                  changes. Nothing is sent. It never overwrites a local edit: that file gets a
+                                  conflict name with --device in it, or goes to <dir>.bonobo-sync/safety.
+                                  --exclude skips a name, for example *.log. Both options are remembered.
   write <path> --from <file | -> [--if-revision <revision>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>...                 Create folders and the folders above them, like mkdir -p. All or nothing.
@@ -1005,6 +1010,15 @@ async function command_upload(args) {
 	return failed.length > 0 || pending.length > 0 ? 1 : 0;
 }
 
+function source_folder(positionals) {
+	check_workspace_paths(positionals);
+	const source = positionals[0].replace(/\/+$/u, "") || "/";
+	if (source !== "/" && source.slice(1).split("/").some((part) => !part || part === "." || part === "..")) {
+		throw new UsageError("Give a full workspace folder path without . or .. segments.");
+	}
+	return source;
+}
+
 async function command_download(args) {
 	const { values, positionals } = parseArgs({
 		args,
@@ -1012,11 +1026,7 @@ async function command_download(args) {
 		options: { to: { type: "string" }, resume: { type: "boolean" } },
 	});
 	if (positionals.length !== 1 || !values.to) throw new UsageError("Use download <folder> --to <directory> [--resume].");
-	check_workspace_paths(positionals);
-	const source = positionals[0].replace(/\/+$/u, "") || "/";
-	if (source !== "/" && source.slice(1).split("/").some((part) => !part || part === "." || part === "..")) {
-		throw new UsageError("Give a full workspace folder path without . or .. segments.");
-	}
+	const source = source_folder(positionals);
 	const credentials = load_credentials();
 	credentials.origin = check_origin(credentials.origin);
 	const { download_folder } = await import("./download.mjs");
@@ -1024,6 +1034,32 @@ async function command_download(args) {
 		source,
 		destination: path.resolve(values.to),
 		resume: values.resume ?? false,
+		origin: credentials.origin,
+		post: (route, body) => post(credentials, route, body, AbortSignal.timeout(90_000)),
+	});
+	print_json(result.report);
+	return result.exitCode;
+}
+
+async function command_sync(args) {
+	const { values, positionals } = parseArgs({
+		args,
+		allowPositionals: true,
+		options: { to: { type: "string" }, exclude: { type: "string", multiple: true }, device: { type: "string" } },
+	});
+	if (positionals.length !== 1 || !values.to) {
+		throw new UsageError("Use sync <folder> --to <directory> [--exclude <name>]... [--device <name>].");
+	}
+	const source = source_folder(positionals);
+	const credentials = load_credentials();
+	credentials.origin = check_origin(credentials.origin);
+	const { sync_folder } = await import("./sync.mjs");
+	const result = await sync_folder({
+		source,
+		destination: path.resolve(values.to),
+		// An empty name clears the remembered list.
+		exclude: values.exclude?.filter(Boolean),
+		device: values.device,
 		origin: credentials.origin,
 		post: (route, body) => post(credentials, route, body, AbortSignal.timeout(90_000)),
 	});
@@ -1223,6 +1259,7 @@ const commands = {
 	upload: command_upload,
 	download: command_download,
 	"download-status": command_download_status,
+	sync: command_sync,
 	read: command_read,
 	write: (args) => command_change("write", args),
 	edit: (args) => command_change("edit", args),

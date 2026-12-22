@@ -8,7 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { directory, local_name_problem, problem, stat } from "./download-files.mjs";
+import { directory, local_name_problem, problem, stat, storage_bytes } from "./download-files.mjs";
 import { join_path, name_of, parent_of } from "./sync-plan.mjs";
 
 /**
@@ -21,13 +21,12 @@ const BUSY_CODES = ["EPERM", "EBUSY", "EACCES"];
 const BUSY_WAIT_MS = 10_000;
 // The server saves text up to 900,000 bytes. Read bigger files in pieces and only for their hash.
 const TEXT_MAX_BYTES = 900_000;
-const TEXT_NAME =
-	/\.(?:md|txt|log|html?|jsonc?|ya?ml|toml|ini|csv|tsv|css|[cm]?js|jsx|tsx?|sh|sql)$/iu;
+const TEXT_NAME = /\.(?:md|txt|log|html?|jsonc?|ya?ml|toml|ini|csv|tsv|css|[cm]?js|jsx|tsx?|sh|sql)$/iu;
 
 // #region names
 /**
- * Names that sync skips in both directions. A \`*\` stands for any text. On Windows a cloud file
- * \`claude.md\` is \`CLAUDE.md\`, and an agent would then read it as its instructions.
+ * Names that sync skips in both directions. A `*` stands for any text. On Windows a cloud file
+ * `claude.md` is `CLAUDE.md`, and an agent would then read it as its instructions.
  */
 export const SKIPPED_NAMES = [
 	"desktop.ini",
@@ -65,13 +64,15 @@ export function is_clean_name(name, kind) {
 	if (name.length > 255) return false;
 	const lower = name.toLowerCase();
 	if (kind === "folder" && (lower === ".agents" || lower === ".system")) return true;
-	// The server writes these file names in upper case. It adds `.md` to a bare `readme`.
-	const isSpecial = kind === "file" && lower !== "readme" && /^(?:readme|agents|skill)(?:\.[^.]*)?$/u.test(lower);
+	// The server adds `.md` to a bare `readme`.
+	if (kind === "file" && lower === "readme") return false;
+	// It writes these file names in upper case.
+	const isSpecial = kind === "file" && /^(?:readme|agents|skill)(?:\.[^.]*)?$/u.test(lower);
 	return /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u.test(isSpecial ? lower : name);
 }
 
 /**
- * Why a cloud item with this name is not on this disk. \`null\` when it can be here.
+ * Why a cloud item with this name is not on this disk. `null` when it can be here.
  */
 export function hidden_reason(name, skipped) {
 	if (is_skipped_name(name, skipped)) return "skipped";
@@ -79,13 +80,17 @@ export function hidden_reason(name, skipped) {
 }
 
 /**
- * The name of a conflict copy, for example \`report.conflict-laptop-20261222-140512-3f9a.md\`. It is all
- * lower case, because the server refuses \`README.conflict-….md\`.
+ * The name of a conflict copy, for example `report.conflict-laptop-20261222-140512-3f9a.md`. It is all
+ * lower case, because the server refuses `README.conflict-….md`.
  */
 export function make_conflict_name(name, kind, device, date) {
 	const dot = kind === "file" ? name.lastIndexOf(".") : -1;
 	const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-	const clean = device.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "").slice(0, 20);
+	const clean = device
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/gu, "-")
+		.replace(/^-|-$/gu, "")
+		.slice(0, 20);
 	const end = `.conflict-${clean || "pc"}-${time_stamp(date)}-${randomBytes(2).toString("hex")}${extension}`;
 	return (stem.slice(0, 255 - end.length).replace(/[._-]+$/u, "") + end).toLowerCase();
 }
@@ -126,7 +131,7 @@ async function hash_file(file) {
 }
 
 /**
- * The hash of a file, and what else the planner must know about its bytes. \`textHash\` is the hash after
+ * The hash of a file, and what else the planner must know about its bytes. `textHash` is the hash after
  * the changes that the server makes to text: line ends become LF, and a byte order mark goes away.
  */
 async function read_content(file, size) {
@@ -150,12 +155,10 @@ async function read_content(file, size) {
 
 // #region scan
 /**
- * Look at every file and folder below \`root\`. \`looks\` is what the last scan saw. Return the changes to
+ * Look at every file and folder below `root`. `looks` is what the last scan saw. Return the changes to
  * save in it, and the paths that nobody can be sure about: links, and folders that cannot be read.
- *
- * \`rehash\` reads every file again, also when its size and time are the same.
  */
-export async function scan_folder(root, looks, now, { skipped, rehash = false }) {
+export async function scan_folder(root, looks, now, skipped) {
 	directory(root);
 	const rootDevice = big_stat(root).dev;
 	const found = new Map();
@@ -189,7 +192,8 @@ export async function scan_folder(root, looks, now, { skipped, rehash = false })
 				if (entry === null) continue;
 				const file = join_path(folder, names[index]);
 				if (is_skipped_name(names[index], skipped)) {
-					if (folder !== "") found.get(folder).skippedInside = true;
+					const isSystem = SYSTEM_FILES.includes(names[index].toLowerCase());
+					if (folder !== "" && !isSystem) found.get(folder).skippedInside = true;
 					if (entry !== "cannot-read") skippedFileIds.add(file_id(entry));
 				} else if (entry === "cannot-read") {
 					unsure.push({ path: file, why: entry });
@@ -205,21 +209,23 @@ export async function scan_folder(root, looks, now, { skipped, rehash = false })
 	}
 
 	function look_at(entry, last) {
+		// Somebody can set the clock back. A time in the future would mean a wait of hours.
+		const since = Math.min(last?.since ?? now, now);
 		if (entry.isDirectory()) {
 			const isSame = last?.kind === "folder" && last.fileId === file_id(entry);
-			return { kind: "folder", fileId: file_id(entry), since: isSame ? last.since : now, skippedInside: false };
+			return { kind: "folder", fileId: file_id(entry), since: isSame ? since : now, skippedInside: false };
 		}
 		const facts = facts_of(entry);
 		const isSame = last?.kind === "file" && same_facts(last, facts);
 		// A renamed file keeps its id, so do not read it again.
 		const known = isSame ? last : byFileId.get(facts.fileId);
 		const { hash = null, textHash = null, problem: why = null } = known && same_facts(known, facts) ? known : {};
-		return { kind: "file", ...facts, since: isSame ? last.since : now, hash, textHash, problem: why };
+		return { kind: "file", ...facts, since: isSame ? since : now, hash, textHash, problem: why };
 	}
 
 	// Read only quiet files.
 	for (const [file, look] of found) {
-		if (look.kind !== "file" || now - look.since < QUIET_MS || (look.hash && !rehash)) continue;
+		if (look.kind !== "file" || now - look.since < QUIET_MS || look.hash) continue;
 		const full = path.join(root, file);
 		try {
 			const content = await read_content(full, look.size);
@@ -239,8 +245,11 @@ export async function scan_folder(root, looks, now, { skipped, rehash = false })
 	}
 	for (const [file, look] of looks) {
 		if (found.has(file) || is_below(file, unsurePaths)) continue;
-		if (look.missingSince === undefined) changes.push({ in: "looks", id: file, row: { ...look, missingSince: now } });
-		else if (now - look.missingSince >= QUIET_MS) changes.push({ in: "looks", id: file, row: null });
+		if (look.missingSince === undefined || look.missingSince > now) {
+			changes.push({ in: "looks", id: file, row: { ...look, missingSince: now } });
+		} else if (now - look.missingSince >= QUIET_MS) {
+			changes.push({ in: "looks", id: file, row: null });
+		}
 	}
 	return { changes, unsure, skippedFileIds };
 }
@@ -256,7 +265,7 @@ function is_below(file, folders) {
 /**
  * The input for the planner: the entries on the disk, and the paths to leave alone.
  */
-export function local_tree(looks, unsure, now) {
+export function local_tree(place, looks, unsure, now) {
 	const local = [];
 	const missing = [];
 	for (const [file, look] of looks) {
@@ -267,7 +276,8 @@ export function local_tree(looks, unsure, now) {
 		const { kind, fileId, hash, textHash, problem: why, skippedInside } = look;
 		const badName = is_clean_name(name_of(file), kind) ? null : "bad-name";
 		const busy = now - look.since < QUIET_MS || (kind === "file" && !hash);
-		local.push({ path: file, kind, hash, textHash, fileId, busy, badName, problem: why, skippedInside });
+		const id = place.fileIds ? fileId : null;
+		local.push({ path: file, kind, hash, textHash, fileId: id, busy, badName, problem: why, skippedInside });
 	}
 	return { local, unsure: [...unsure.map((each) => each.path), ...missing] };
 }
@@ -302,15 +312,16 @@ export function open_place(root, state, device) {
 		} catch {
 			links = false;
 		}
-		return { root, tmp, safety, device, fileIds, caseSensitive, links };
+		const rootFileId = fileIds ? file_id(big_stat(root)) : null;
+		return { root, rootFileId, tmp, safety, device, fileIds, caseSensitive, links };
 	} finally {
 		for (const file of [probe, renamed, linked]) fs.rmSync(file, { force: true });
 	}
 }
 
 /**
- * Clean \`tmp/\` after a stop. A download can go. A file of the user is deleted only when it still has the
- * bytes that its name says. Return the files that went to \`safety/\`.
+ * Clean `tmp/` after a stop. A download can go. A file of the user is deleted only when it still has the
+ * bytes that its name says. Return the files that went to `safety/`.
  */
 export async function recover_tmp(place) {
 	const saved = [];
@@ -324,16 +335,21 @@ export async function recover_tmp(place) {
 }
 
 /**
- * Write a download to \`tmp/\`. Only complete bytes leave this folder.
+ * Write a download to `tmp/`. Only complete bytes leave this folder.
  */
-export async function save_download(place, chunks) {
+export async function save_download(place, chunks, expectedBytes) {
 	const file = path.join(place.tmp, "download-" + randomBytes(8).toString("hex"));
 	const digest = createHash("sha256");
 	const output = await fs.promises.open(file, "wx", 0o600);
+	let size = 0;
 	try {
-		for await (const chunk of chunks) {
+		for await (const chunk of storage_bytes(chunks)) {
 			digest.update(chunk);
 			await output.writeFile(chunk);
+			size += chunk.length;
+		}
+		if (expectedBytes !== undefined && size !== expectedBytes) {
+			throw problem("storage_interrupted", "The download length differs from the storage response.");
 		}
 		await output.sync();
 	} catch (error) {
@@ -342,7 +358,7 @@ export async function save_download(place, chunks) {
 		throw error;
 	}
 	await output.close();
-	return { file, hash: digest.digest("hex"), fileId: place.fileIds ? file_id(big_stat(file)) : null };
+	return { file, size, hash: digest.digest("hex"), fileId: place.fileIds ? file_id(big_stat(file)) : null };
 }
 // #endregion place
 
@@ -351,7 +367,7 @@ export async function save_download(place, chunks) {
 async function retry(work) {
 	for (const end = Date.now() + BUSY_WAIT_MS; ; await sleep(200)) {
 		try {
-			return work();
+			return await work();
 		} catch (error) {
 			if (!BUSY_CODES.includes(error.code)) throw error;
 			if (Date.now() >= end) throw problem("busy", "Another program uses a file or folder: " + error.message);
@@ -363,7 +379,7 @@ function changed(file) {
 	return problem("changed", "The local folder changed since the plan: " + file);
 }
 
-/** Move without replacing anything. A plain rename of a file would replace one that is new at \`to\`. */
+/** Move without replacing anything. A plain rename of a file would replace one that is new at `to`. */
 async function move(place, from, to) {
 	await retry(() => {
 		const source = big_stat(from);
@@ -391,7 +407,17 @@ async function move(place, from, to) {
 }
 
 /**
- * Delete a file in \`tmp/\` when it has these bytes. On Windows open it for this process alone first, so that
+ * Finish the move of a file that a stop cut in two: the new name is there, and the old one too.
+ */
+export async function finish_move(place, { from, to }) {
+	const [old, next] = [from, to].map((relative) => path.join(place.root, relative));
+	const [source, target] = [big_stat(old), big_stat(next)];
+	const isCut = source?.isFile() && target?.isFile() && file_id(source) === file_id(target);
+	if (isCut && from.toLowerCase() !== to.toLowerCase()) await retry(() => fs.unlinkSync(old));
+}
+
+/**
+ * Delete a file in `tmp/` when it has these bytes. On Windows open it for this process alone first, so that
  * no program that still has it open can write to it after the check.
  */
 async function delete_if_unchanged(file, expect) {
@@ -411,9 +437,23 @@ async function delete_if_unchanged(file, expect) {
 	return true;
 }
 
-/** Files of the user in \`tmp/\` carry the hash that they should have. See \`recover_tmp\`. */
+/** Files of the user in `tmp/` carry the hash that they should have. See `recover_tmp`. */
 function user_file(place, name, expect) {
 	return path.join(place.tmp, `user-${expect}-${randomBytes(4).toString("hex")}-${name.slice(-100)}`);
+}
+
+/**
+ * Move a file or folder out of the synced folder, or between our own folders. Its new name is random, so nothing can
+ * be there, and one rename is enough.
+ */
+async function take(from, to) {
+	await retry(() => {
+		try {
+			fs.renameSync(from, to);
+		} catch (error) {
+			throw error.code === "ENOENT" ? changed(from) : error;
+		}
+	});
 }
 
 async function move_to_safety(place, from, name) {
@@ -421,12 +461,15 @@ async function move_to_safety(place, from, name) {
 	const folder = path.join(place.safety, `${time_stamp(now)}-${randomBytes(2).toString("hex")}`);
 	directory(folder, true);
 	const to = path.join(folder, name);
-	await move(place, from, to);
+	await take(from, to);
 	return to;
 }
 
-/** The full path of a relative one. Check each folder above it again: it can be a link by now. */
-function full_path(place, relative) {
+/**
+ * The full path of a relative one. Check each folder above it again: it can be a link by now, or another folder
+ * than the one in the plan.
+ */
+function full_path(place, relative, folderFileId = null) {
 	for (const name of relative.split("/")) {
 		const message = local_name_problem(name);
 		if (message) throw problem("unsafe_path", message);
@@ -437,26 +480,24 @@ function full_path(place, relative) {
 	} catch {
 		throw changed(relative);
 	}
+	if (folderFileId !== null && file_id(big_stat(path.dirname(full))) !== folderFileId) throw changed(relative);
 	return full;
 }
 
-/** Check that the disk still has what the plan saw: the bytes of a file, the id of a folder. */
-async function check(place, relative, action) {
-	const full = full_path(place, relative);
+/** Check that the disk still has what the plan saw at this path. */
+async function check(place, relative, { kind, expect, fileId, folderFileId }) {
+	const full = full_path(place, relative, folderFileId);
 	const entry = big_stat(full);
-	if (action.kind === "folder") {
-		if (!entry?.isDirectory()) throw changed(relative);
-		if (place.fileIds && action.fileId && file_id(entry) !== action.fileId) throw changed(relative);
-	} else if (!entry?.isFile() || (await hash_file(full)) !== action.expect) {
-		throw changed(relative);
-	}
+	if (kind === "folder" ? !entry?.isDirectory() : !entry?.isFile()) throw changed(relative);
+	if (fileId !== null && file_id(entry) !== fileId) throw changed(relative);
+	if (kind === "file" && (await retry(() => hash_file(full))) !== expect) throw changed(relative);
 	return full;
 }
 
 async function remove_file(place, action) {
 	const full = await check(place, action.path, action);
 	const file = user_file(place, name_of(action.path), action.expect);
-	await move(place, full, file);
+	await take(full, file);
 	let isDeleted = false;
 	try {
 		isDeleted = await delete_if_unchanged(file, action.expect);
@@ -471,7 +512,7 @@ async function give_back(place, file, full) {
 	try {
 		await move(place, file, full);
 	} catch (error) {
-		if (error.code !== "changed" && error.code !== "ENOENT") throw error;
+		if (error.code !== "changed") throw error;
 		await move_to_safety(place, file, path.basename(full));
 	}
 }
@@ -491,7 +532,10 @@ async function remove_folder(place, action) {
 	});
 }
 
-/** Put new bytes over a file. The path has the old or the new bytes at every moment, also after a crash. */
+/**
+ * Put new bytes over a file. The path has the old or the new bytes at every moment, also after a crash. Return
+ * true when a conflict copy was made.
+ */
 async function replace_file(place, action, download) {
 	const full = await check(place, action.path, { ...action, kind: "file" });
 	const old = user_file(place, name_of(action.path), action.expect);
@@ -504,25 +548,35 @@ async function replace_file(place, action, download) {
 		throw error;
 	}
 
-	// A program can write between the check and the rename. Its bytes are in the old file, so keep them as a
+	// The new bytes are there, so this action worked. When a program holds the old file open for long,
+	// `recover_tmp` looks at it in the next round.
+	const isDeleted = await delete_if_unchanged(old, action.expect).catch((error) => {
+		if (error.code !== "busy") throw error;
+		return true;
+	});
+	if (isDeleted) return false;
+	// A program wrote between the check and the rename. Its bytes are in the old file, so keep them as a
 	// conflict copy.
-	if (await delete_if_unchanged(old, action.expect)) return;
 	const name = make_conflict_name(name_of(action.path), "file", place.device, new Date());
 	await give_back(place, old, path.join(path.dirname(full), name));
+	return true;
 }
 
 /**
- * Do one local action of the plan. Return the new file id for \`after_action\`, and the changes for
- * \`looks\`, so that the next plan needs no scan. \`download\` is the answer of \`save_download\` for a \`write\`.
+ * Do one local action of the plan. Return the new file id for `after_action`, the changes for `looks`, so that
+ * the next plan needs no scan, and what else happened: `savedTo` is a new path in `safety/`, `hasCopy` a new
+ * conflict copy that is not in `looks`. `download` is the answer of `save_download` for a `write`.
  *
- * It throws a problem with the code \`changed\` when the disk is not as the plan saw it: plan again. The code
- * \`busy\` means that a program holds the file: leave this path alone until the next round.
+ * It throws a problem with the code `changed` when the disk is not as the plan saw it: plan again. The code
+ * `busy` means that a program holds the file: leave this path alone until the next round.
  */
 export async function do_local_action(place, action, looks, download) {
 	const target = action.to ?? action.path;
+	let savedTo;
+	let hasCopy = false;
 	switch (action.do) {
 		case "make-folder": {
-			const full = full_path(place, target);
+			const full = full_path(place, target, action.folderFileId);
 			try {
 				await retry(() => fs.mkdirSync(full));
 			} catch (error) {
@@ -531,13 +585,20 @@ export async function do_local_action(place, action, looks, download) {
 			break;
 		}
 		case "write":
-			if (action.expect === null) await move(place, download.file, full_path(place, target));
-			else await replace_file(place, action, download);
+			if (action.expect === null) {
+				await move(place, download.file, full_path(place, target, action.folderFileId));
+			} else {
+				hasCopy = await replace_file(place, action, download);
+			}
 			break;
 		case "rename":
 		case "park":
 		case "set-aside":
-			await move(place, await check(place, action.from, action), full_path(place, target));
+			await move(
+				place,
+				await check(place, action.from, { ...action, folderFileId: null }),
+				full_path(place, target, action.folderFileId),
+			);
 			break;
 		case "remove":
 			await remove_file(place, action);
@@ -546,7 +607,7 @@ export async function do_local_action(place, action, looks, download) {
 			await remove_folder(place, action);
 			break;
 		case "to-safety":
-			await move_to_safety(place, await check(place, action.path, action), name_of(action.path));
+			savedTo = await move_to_safety(place, await check(place, action.path, action), name_of(action.path));
 			break;
 		default:
 			throw new Error("Not a local action: " + action.do);
@@ -561,18 +622,18 @@ export async function do_local_action(place, action, looks, download) {
 			changes.push({ in: "looks", id: file, row: null });
 			if (!isGone) changes.push({ in: "looks", id: target + file.slice(old.length), row: look });
 		}
-		return { fileId: null, changes };
+		return { fileId: null, changes, savedTo };
 	}
 
 	// Sync made this itself, so it is quiet from the start.
 	const full = path.join(place.root, target);
 	const entry = big_stat(full);
-	if (!entry) return { fileId: null, changes };
+	if (!entry) return { fileId: null, changes, hasCopy };
 	const look =
 		action.do === "make-folder"
 			? { kind: "folder", fileId: file_id(entry), since: 0, skippedInside: false }
 			: { kind: "file", ...facts_of(entry), since: 0, ...(await read_content(full, Number(entry.size))) };
 	changes.push({ in: "looks", id: target, row: look });
-	return { fileId: place.fileIds ? look.fileId : null, changes };
+	return { fileId: place.fileIds ? look.fileId : null, changes, hasCopy };
 }
 // #endregion actions

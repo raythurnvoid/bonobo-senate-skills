@@ -1,11 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { open_download } from "./download-files.mjs";
 
-const BATCH_SIZE = 20;
-const MAX_ATTEMPTS = 5;
+export const BATCH_SIZE = 20;
+export const MAX_ATTEMPTS = 5;
 const MS_PER_FILE = 500; // The bulk bucket refills at 120 files per minute.
 
-function failure(stage, code, message, status) {
+export function failure(stage, code, message, status) {
 	return Object.assign(new Error(message), { stage, code, status });
 }
 
@@ -31,17 +31,18 @@ function api_failure(route, result) {
 	return failure(route, code, "HTTP " + result.status + " (" + code + ")", result.status);
 }
 
-function local_failure(error) {
+export function local_failure(error) {
 	const code = typeof error.code === "string" && /^[A-Za-z_]{1,40}$/u.test(error.code) ? error.code : "local_error";
-	const known = ["busy", "conflict", "source_changed", "unsafe_path", "invalid_checkpoint", "storage_interrupted"];
+	// Our own problems have a code in lower case, and their message is safe to print.
+	const isOwn = code === error.code && code === code.toLowerCase();
 	return failure(
 		code === "storage_interrupted" ? "storage GET" : "local file",
 		code,
-		known.includes(code) ? error.message : "Local file operation failed (" + code + ").",
+		isOwn ? error.message : "Local file operation failed (" + code + ").",
 	);
 }
 
-async function transfer(origin, target, item, store) {
+export async function transfer(origin, target, item, store) {
 	let url;
 	try {
 		url = new URL(target.url);
@@ -91,42 +92,13 @@ async function transfer(origin, target, item, store) {
 	}
 }
 
-export async function download_folder({ origin, source, destination, resume, post }) {
-	let store;
-	const report = {
-		status: "running",
-		source,
-		destination,
-		filesSeen: 0,
-		saved: 0,
-		verified: 0,
-		bytes: 0,
-		retries: 0,
-		failed: 0,
-		denied: 0,
-		conflicts: 0,
-	};
+/**
+ * The requests for one source folder, with the pace of the download limit. `record` gets each failed try.
+ * `report` counts the retries and gets the name of the workspace.
+ */
+export function open_source({ origin, source, destination, post, record, report }) {
 	let tokens = BATCH_SIZE;
 	let lastCharge = Date.now();
-	let lastProgress = 0;
-	const beforeCheckpoint = [];
-
-	async function record(error, path, attempt, retry) {
-		const entry = {
-			time: new Date().toISOString(),
-			path,
-			stage: error.stage,
-			attempt,
-			code: error.code,
-			...(error.status ? { status: error.status } : {}),
-			message: error.message,
-			retry,
-		};
-		process.stderr.write(JSON.stringify(entry) + "\n");
-		error.recorded = true;
-		if (store) await store.error(entry);
-		else beforeCheckpoint.push(entry);
-	}
 
 	// The server also charges each refused ID. Share one clock across batches, splits and retries.
 	async function pace(count) {
@@ -203,6 +175,45 @@ export async function download_folder({ origin, source, destination, resume, pos
 			serviceAccountId: key.serviceAccountId,
 			rootId,
 		};
+	}
+
+	return { request, root_id, identify };
+}
+
+export async function download_folder({ origin, source, destination, resume, post }) {
+	let store;
+	const report = {
+		status: "running",
+		source,
+		destination,
+		filesSeen: 0,
+		saved: 0,
+		verified: 0,
+		bytes: 0,
+		retries: 0,
+		failed: 0,
+		denied: 0,
+		conflicts: 0,
+	};
+	let lastProgress = 0;
+	const beforeCheckpoint = [];
+	const { request, root_id, identify } = open_source({ origin, source, destination, post, record, report });
+
+	async function record(error, path, attempt, retry) {
+		const entry = {
+			time: new Date().toISOString(),
+			path,
+			stage: error.stage,
+			attempt,
+			code: error.code,
+			...(error.status ? { status: error.status } : {}),
+			message: error.message,
+			retry,
+		};
+		process.stderr.write(JSON.stringify(entry) + "\n");
+		error.recorded = true;
+		if (store) await store.error(entry);
+		else beforeCheckpoint.push(entry);
 	}
 
 	function count_error(error) {

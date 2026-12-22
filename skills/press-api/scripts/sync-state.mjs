@@ -66,13 +66,13 @@ export async function open_state(file) {
 	}
 
 	try {
-		// Wait for the disk at each commit. A row says what sync is about to do with a file, so it must be
-		// on the disk before the file changes.
-		database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
 		const { user_version: format } = database.prepare("PRAGMA user_version").get();
 		if (format !== 0 && format !== FORMAT) {
 			throw problem("invalid_state", "Another version of this program wrote the sync state. Update the program.");
 		}
+		// Wait for the disk at each commit. A row says what sync is about to do with a file, so it must be
+		// on the disk before the file changes.
+		database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
 		if (format === 0) {
 			in_transaction(() => {
 				for (const table of TABLES) {

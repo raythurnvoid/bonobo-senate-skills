@@ -86,7 +86,7 @@ async function connected(socket) {
 	});
 }
 
-async function lock(checkpoint) {
+export async function lock(checkpoint, busyMessage) {
 	for (let generation = 0; ; generation++) {
 		const socket = socket_name(checkpoint, generation);
 		const server = net.createServer((client) => client.end());
@@ -99,7 +99,7 @@ async function lock(checkpoint) {
 		} catch (error) {
 			if (error.code !== "EADDRINUSE") throw error;
 			if (["win32", "linux"].includes(process.platform) || (await connected(socket))) {
-				throw problem("busy", "Another download is writing this destination.");
+				throw problem("busy", busyMessage);
 			}
 		}
 	}
@@ -181,7 +181,7 @@ function discard_unpublished(receipt) {
 	if (stat(temp)?.nlink === 1) fs.unlinkSync(temp);
 }
 
-async function* storage_bytes(body) {
+export async function* storage_bytes(body) {
 	try {
 		yield* body;
 	} catch {
@@ -228,7 +228,7 @@ export async function open_download(destination, identity, resume) {
 		}
 	}
 	directory(checkpoint);
-	const close = await lock(checkpoint);
+	const close = await lock(checkpoint, "Another download is writing this destination.");
 	try {
 		if (!isDeepStrictEqual(read_json(path.join(checkpoint, "run.json")), expected)) {
 			throw problem(
