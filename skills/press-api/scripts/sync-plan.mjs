@@ -15,6 +15,8 @@
 // - `folderFileId`: the file id of the folder that the action writes into. When the user swaps two folders, a path
 //   leads to another folder, and a private file could land in an open one.
 // An id that is null is not checked: that is the synced folder itself, or a disk without file ids.
+// - `there`: only for "trash". The file id of another entry that has the path of the deleted item now, or null. When
+//   something else of the same `kind` is there, the user took the delete back.
 //
 // Row of `base`:
 //   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped }
@@ -26,9 +28,11 @@
 //   - `writing`: { version, hash, fileId } of the cloud bytes that sync was about to put on the disk. If sync
 //     stops after that, the file must not look like a new file of the user.
 //   - `sending`: hash of the bytes that sync was about to save in the cloud.
-//   - `skipped`: the user skips this name now. Leave the item alone on both sides.
-//   - `localPlace`: { parentId, name, parked } when the item is at another place on this disk. The name is
-//     a path when the item is inside a folder that exists only here.
+//   - `skipped`: the user skips this name now, or the name of a folder that it is in, in the cloud or here. Leave the
+//     item alone on both sides.
+//   - `localPlace`: { parentId, name, parked, aside } when the item is at another place on this disk. The name is
+//     a path when the item is inside a folder that exists only here. With `parked` or `aside`, sync gave this name and
+//     not the user, so it is never sent.
 //
 // Item of `cloud`:
 //   { id, kind, parentId, name, state, version, readOnly, restricted, hidden }
@@ -52,7 +56,7 @@
 //     copy), "remove", "remove-folder", "to-safety", "fetch" (download only to compare).
 //   - in the cloud: "save", "send-new", "send-folder", "move", "trash".
 // - `notes`: { why, id, path }, what stays different. `why` is "changed-here", "read-only", "refused", "pending",
-//   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", or the reason in `hidden`,
+//   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", or the reason in `hidden`,
 //   `badName` or `problem`.
 // - `asks`: { ask, files }. "mass-delete", "first-send" and "many-sends" wait until the user accepts them.
 
@@ -134,17 +138,18 @@ export function plan_sync(input) {
 	const saves = [];
 	const newItems = [];
 
-	// Folder path to its entries by folded name.
+	// Folded folder path to its entries by folded name.
 	const folders = new Map([["", new Map()]]);
 	for (const entry of local) {
-		const parent = parent_of(entry.path);
+		const path = fold(entry.path);
+		const parent = parent_of(path);
 		if (!folders.has(parent)) folders.set(parent, new Map());
-		folders.get(parent).set(fold(name_of(entry.path)), entry);
-		if (entry.kind === "folder" && !folders.has(entry.path)) folders.set(entry.path, new Map());
+		folders.get(parent).set(name_of(path), entry);
+		if (entry.kind === "folder" && !folders.has(path)) folders.set(path, new Map());
 	}
 
 	function entry_at(path) {
-		return folders.get(parent_of(path))?.get(fold(name_of(path)));
+		return folders.get(fold(parent_of(path)))?.get(fold(name_of(path)));
 	}
 
 	// An unsure path covers everything below it.
@@ -180,25 +185,46 @@ export function plan_sync(input) {
 		owner.set(entry.path, row.id);
 	}
 
-	const diskFolderIds = new Set();
-	for (const entry of local) if (entry.kind === "folder" && entry.fileId != null) diskFolderIds.add(entry.fileId);
-	const knownFolderIds = new Set();
-	for (const row of base.values()) {
-		if (row.here && row.kind === "folder" && row.fileId != null) knownFolderIds.add(row.fileId);
+	const diskIds = new Set();
+	for (const entry of local) if (entry.fileId != null) diskIds.add(entry.fileId);
+	const knownIds = new Set();
+	for (const row of base.values()) if (row.here && row.fileId != null) knownIds.add(row.fileId);
+
+	// "trash" or "away" when the item is gone in the cloud. `standing` below knows more, but it needs to know first
+	// which entry is which item.
+	function gone_as(id) {
+		const above = new Set();
+		let result;
+		let isRestricted = false;
+		for (let current = id; current !== null && !above.has(current); current = cloud.get(current).parentId) {
+			const item = cloud.get(current);
+			if (!item || item.hidden || !["ready", "pending", "trash"].includes(item.state)) return "away";
+			isRestricted ||= item.restricted;
+			if (item.state === "trash") result = isRestricted ? "away" : "trash";
+			if (result === "away") return result;
+			above.add(current);
+		}
+		return result;
 	}
 
 	// The path of this row can hold something else now.
 	function is_other_entry(row, entry) {
-		if (row.kind === "file") {
-			// Sync stopped before the new file was at its path. Only the downloaded bytes or their file id are ours.
-			const isNew = row.leaving && row.localHash === null;
-			const isOurs = entry.hash === row.writing?.hash || (entry.fileId != null && entry.fileId === row.writing?.fileId);
-			return isNew && !isOurs;
-		}
+		const { fileId, hash } = entry;
+		if (fileId != null && fileId === row.fileId) return false;
+		const isKnown = knownIds.has(fileId);
+		const isElsewhere = diskIds.has(row.fileId);
 		// The path holds another known folder, or this folder is somewhere else. Trust the ids then: private
 		// files must not land in an open folder because two folders changed their names.
-		if (entry.fileId == null || entry.fileId === row.fileId) return false;
-		return knownFolderIds.has(entry.fileId) || (row.fileId != null && diskFolderIds.has(row.fileId));
+		if (row.kind === "folder") return isKnown || isElsewhere;
+
+		if (hash === row.writing?.hash || !(isKnown || row.leaving)) return false;
+		const gone = gone_as(row.id);
+		// The user put another file that sync knows at the path of a file that is gone.
+		if (gone && isKnown) return true;
+		// What is at the path of a lost file can be an edit of it, so it must go too.
+		if (gone === "away") return false;
+		// Sync stopped. It had moved the file already, or the new file did not arrive.
+		return row.leaving && (isElsewhere || (row.localHash === null && (isKnown || fileId == null)));
 	}
 
 	// Look at the path first. An item whose path still holds something of the same kind is that item, also
@@ -252,6 +278,9 @@ export function plan_sync(input) {
 			for (const child of rowsIn.get(row.id) ?? []) {
 				if (seen.has(child.id)) continue;
 				seen.add(child.id);
+				if (expected.has(row.id)) {
+					expected.set(child.id, join_path(expected.get(row.id), (child.localPlace ?? child).name));
+				}
 				missing.push(child);
 			}
 		}
@@ -274,16 +303,6 @@ export function plan_sync(input) {
 		if (entry) match(row, entry);
 	}
 
-	// The user can put a file over another known file. Then two rows have its file id. Clear the id of the old
-	// row while the path still tells which one is right. Two hard links have one id, so both rows are right.
-	const idOfFile = new Map();
-	for (const [id, entry] of at) if (entry.fileId != null) idOfFile.set(entry.fileId, id);
-	for (const row of base.values()) {
-		const id = row.fileId == null ? undefined : idOfFile.get(row.fileId);
-		if (id !== undefined && id !== row.id && row.here && at.get(row.id)?.fileId !== row.fileId)
-			rowActions.push({ do: "settle", id: row.id, patch: { fileId: null } });
-	}
-
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
 	// that somebody is writing, or a file that is missing for the first time.
 	const held = new Set();
@@ -294,13 +313,13 @@ export function plan_sync(input) {
 	for (const row of missing) {
 		if (at.has(row.id)) continue;
 		const parentId = (row.localPlace ?? row).parentId;
-		// The user can rename a file to a skipped name. That is no delete.
-		const isSkipped = row.fileId != null && input.skippedFileIds?.has(row.fileId);
+		// The user can rename a file to a skipped name. In two-way that must not count as a delete.
+		const isSkipped = twoWay && row.fileId != null && input.skippedFileIds?.has(row.fileId);
+		if (isSkipped && !row.skipped) notes.push({ why: "skipped", id: row.id });
 		if (isSkipped || held.has(parentId) || (expected.has(row.id) && is_unsure(expected.get(row.id)))) held.add(row.id);
 	}
 
-	function is_changed(id) {
-		const { hash } = at.get(id);
+	function is_changed(id, { hash } = at.get(id)) {
 		const row = base.get(id);
 		return hash !== row.localHash && hash !== row.writing?.hash;
 	}
@@ -393,6 +412,36 @@ export function plan_sync(input) {
 		return result;
 	}
 
+	// Files with the id of a lost file at another place: the user renamed that file and wrote a new one with its name, or
+	// put it over another file. Or it is a conflict copy, and the access was lost before the new version was here. These
+	// bytes must go too. Only the row of the lost file can tell, so the row stays until its copy is gone.
+	const copyById = new Map();
+	for (const entry of local) {
+		if (entry.kind !== "file" || entry.fileId == null) continue;
+		// Two hard links have one id. Each one belongs to its own row.
+		if (base.get(owner.get(entry.path))?.fileId !== entry.fileId) copyById.set(entry.fileId, entry);
+	}
+	const lostCopies = new Map();
+	const lostPaths = new Set();
+	for (const [id, row] of base) {
+		if (row.kind !== "file" || standing(id) !== "away") continue;
+		const copy = copyById.get(row.fileId) ?? copyById.get(row.writing?.fileId);
+		if (!copy || copy === at.get(id) || lostPaths.has(copy.path)) continue;
+		lostCopies.set(id, copy);
+		lostPaths.add(copy.path);
+	}
+
+	// The user can put a file over another known file. Then two rows have its file id. Clear the id of the old
+	// row while the path still tells which one is right. Two hard links have one id, so both rows are right.
+	const idOfFile = new Map();
+	for (const [id, entry] of at) if (entry.fileId != null) idOfFile.set(entry.fileId, id);
+	for (const row of base.values()) {
+		const id = row.fileId == null ? undefined : idOfFile.get(row.fileId);
+		const isOld = id !== undefined && id !== row.id && at.get(row.id)?.fileId !== row.fileId;
+		if (isOld && row.here && !lostCopies.has(row.id))
+			rowActions.push({ do: "settle", id: row.id, patch: { fileId: null } });
+	}
+
 	function sends(item) {
 		return twoWay && !item.readOnly && !denied.has(item.id);
 	}
@@ -460,7 +509,10 @@ export function plan_sync(input) {
 		// The user moved it into a folder that exists only here. That folder must be sent first.
 		if (parentId === undefined) {
 			if (can_reach_cloud(parent_of(path))) return { go: "wait" };
-			return is_in_refused_folder(path) ? keep(place_here(at.get(id)), "only-here") : { go: "rename" };
+			const here = place_here(at.get(id));
+			// Somebody can have moved the folder around it into this one. Then it cannot stay in there.
+			const canStay = is_in_refused_folder(path) && !is_inside_cloud(here.parentId, id);
+			return canStay ? keep(here, "only-here") : { go: "rename" };
 		}
 		if (standing(parentId) !== "ready") return { go: "rename" };
 		if (is_inside_cloud(parentId, id)) return { go: moves_out(parentId, id) ? "wait" : "rename" };
@@ -497,7 +549,7 @@ export function plan_sync(input) {
 		const above = new Set();
 		for (let current = row; current && !above.has(current);) {
 			const item = cloud.get(current.id);
-			if (current.leaving || !current.here || (item && !same_place(current, item))) return true;
+			if (current.leaving || (item && !same_place(current, item))) return true;
 			above.add(current);
 			const { parentId } = current.localPlace ?? current;
 			current = parentId === null || at.has(parentId) ? undefined : base.get(parentId);
@@ -591,15 +643,23 @@ export function plan_sync(input) {
 		const entry = at.get(id);
 		let send = false;
 		let kept = entry.skippedInside || unsureInside.has(fold(entry.path));
-		for (const child of folders.get(entry.path)?.values() ?? []) {
+		for (const child of folders.get(fold(entry.path))?.values() ?? []) {
 			const childId = owner.get(child.path);
 			if (childId === undefined) {
-				if (standing(id) === "away" || entry_held(child)) return "wait";
+				if (standing(id) === "away" || entry_held(child) || lostPaths.has(child.path)) return "wait";
 				if (twoWay && can_send(child)) send = true;
 				else kept = true;
 				continue;
 			}
-			if (held.has(childId) || standing(childId) !== "trash") return "wait";
+			// The user skips its name in the cloud. It stays, like a file with a skipped name here.
+			if (base.get(childId).skipped) {
+				kept = true;
+				continue;
+			}
+			if (held.has(childId)) return "wait";
+			// The caller can lose a folder inside, and it can have something that must stay here.
+			const canStay = child.kind === "folder" ? ["trash", "away"] : ["trash"];
+			if (!canStay.includes(standing(childId))) return "wait";
 			if (child.kind === "folder") {
 				if (gone_folder_wish(childId) !== "kept") return "wait";
 				kept = true;
@@ -655,7 +715,8 @@ export function plan_sync(input) {
 			if (held.has(other)) continue;
 			const entry = at.get(other);
 			let patch;
-			if (entry) patch = { localPlace: place_here(entry) };
+			// When sync moved it and stopped, the name is not a wish of the user.
+			if (entry) patch = { localPlace: { ...place_here(entry), aside: base.get(other).leaving } };
 			else if (cloud.has(other) && missing_wish(other) === "again") patch = { here: false, localPlace: null };
 			if (!patch) continue;
 			rowActions.push({ do: "settle", id: other, patch });
@@ -672,7 +733,7 @@ export function plan_sync(input) {
 		if (is_unsure(path)) return {};
 		const entry = entry_at(path);
 		if (!entry) return nobody_expects(path, id) ? { free: true } : {};
-		if (asidePaths.has(entry.path)) return {};
+		if (asidePaths.has(entry.path) || lostPaths.has(entry.path)) return {};
 		const other = owner.get(entry.path);
 		if (other === id) return { free: true };
 		if (other === undefined) return entry_held(entry) ? {} : { entry };
@@ -697,7 +758,7 @@ export function plan_sync(input) {
 		for (let attempt = 0; ; attempt++) {
 			const name = conflict_name(oldName, entry.kind, attempt);
 			const to = join_path(folder, name);
-			if (folders.get(folder).has(fold(name)) || newNames.has(fold(to))) continue;
+			if (folders.get(fold(folder)).has(fold(name)) || newNames.has(fold(to))) continue;
 			if (cloud_id_at(to) !== undefined) continue;
 			newNames.add(fold(to));
 			const action = { do: "set-aside", id, from: entry.path, to, ...must_find(entry), forget };
@@ -712,6 +773,8 @@ export function plan_sync(input) {
 
 	// The item at a wanted path, and the item that wants it.
 	const wantedBy = new Map();
+	// Items that want a path or a folder that is on hold.
+	const stuck = new Set();
 
 	// Items that sync knows.
 
@@ -720,6 +783,20 @@ export function plan_sync(input) {
 		const state = standing(id);
 		if (state === "unclear") continue;
 		const entry = at.get(id);
+
+		const copy = lostCopies.get(id);
+		if (copy) {
+			const other = owner.get(copy.path);
+			if (entry_held(copy) || held.has(other)) continue;
+			// The file of another item is under this copy. Forget that it was here, and it comes back.
+			if (other !== undefined) rowActions.push({ do: "settle", id: other, patch: notHere });
+			else {
+				const what = is_changed(id, copy) ? "to-safety" : "remove";
+				diskActions.push({ do: what, path: copy.path, ...must_find(copy) });
+			}
+			continue;
+		}
+		if (entry && lostPaths.has(entry.path)) continue;
 
 		if (state === "trash" || state === "away") {
 			if (!entry) {
@@ -796,6 +873,8 @@ export function plan_sync(input) {
 				continue;
 			}
 			if (spot.waitsFor !== undefined) wantedBy.set(spot.waitsFor, id);
+			else if (possible) stuck.add(id);
+			if (row.localPlace?.parked) notes.push({ why: "name-taken", id, path });
 		}
 
 		if (entry.kind === "file" && item.state === "ready") {
@@ -817,7 +896,8 @@ export function plan_sync(input) {
 					const patch = { version: item.version, cloudHash: bytes.hash, localHash: bytes.hash, sending: null };
 					rowActions.push({ do: "settle", id, patch });
 				} else if (same_bytes(entry, bytes.hash)) {
-					const patch = { version: item.version, cloudHash: bytes.hash, localHash: entry.hash, fileId: entry.fileId };
+					const { hash: localHash, fileId } = entry;
+					const patch = { version: item.version, cloudHash: bytes.hash, localHash, fileId };
 					rowActions.push({ do: "settle", id, patch });
 				} else if (changedHere) {
 					set_aside(entry, id, false);
@@ -850,8 +930,14 @@ export function plan_sync(input) {
 			}
 		}
 
-		if (row.leaving || (entry.fileId ?? null) !== (row.fileId ?? null)) {
-			rowActions.push({ do: "settle", id, patch: { fileId: entry.fileId, leaving: false } });
+		// The cloud still has the old version, so a save that was cut off did not arrive.
+		const isUnsent = row.sending != null && item.state === "ready";
+		// Sync can stop after it saved the parked name and before it gave it. Or the user moved the parked item.
+		const isNotParked = Boolean(row.localPlace?.parked) && expected.get(id) !== path;
+		if (row.leaving || isUnsent || isNotParked || (entry.fileId ?? null) !== (row.fileId ?? null)) {
+			const localPlace = isNotParked ? { ...place_here(entry), aside: true } : row.localPlace;
+			const sending = isUnsent ? null : row.sending;
+			rowActions.push({ do: "settle", id, patch: { fileId: entry.fileId, leaving: false, localPlace, sending } });
 		}
 	}
 
@@ -881,7 +967,9 @@ export function plan_sync(input) {
 			const parentWish = item.parentId === null || at.has(item.parentId) ? null : missing_wish(item.parentId);
 			// One call for the whole folder, so that the Trash has one entry.
 			if (parentWish !== "trash" && parentWish !== "wait") {
-				trashes.push({ do: "trash", id, kind: item.kind, version: item.version });
+				const path = expected.get(id);
+				const there = (path !== undefined && entry_at(path)?.fileId) || null;
+				trashes.push({ do: "trash", id, kind: item.kind, version: item.version, path, there });
 			}
 			continue;
 		}
@@ -889,7 +977,7 @@ export function plan_sync(input) {
 		// Save this before the folder is here again. Then its files would look deleted by the user.
 		const row = base.get(id);
 		if (row?.here && (comes_back(row) || cutOff.has(id))) {
-			rowActions.push({ do: "settle", id, patch: { here: false, leaving: false, localPlace: null, writing: null } });
+			rowActions.push({ do: "settle", id, patch: notHere });
 			continue;
 		}
 
@@ -918,6 +1006,8 @@ export function plan_sync(input) {
 			set_aside(spot.entry, spot.other, true);
 		} else if (spot.waitsFor !== undefined) {
 			wantedBy.set(spot.waitsFor, id);
+		} else {
+			stuck.add(id);
 		}
 	}
 
@@ -935,7 +1025,7 @@ export function plan_sync(input) {
 	// Entries that exist only here.
 
 	for (const entry of local) {
-		if (owner.has(entry.path) || entry_held(entry)) continue;
+		if (owner.has(entry.path) || entry_held(entry) || lostPaths.has(entry.path)) continue;
 		const { path } = entry;
 		const parentId = folder_id(path);
 		if (parentId === undefined) {
@@ -990,9 +1080,22 @@ export function plan_sync(input) {
 		const item = cloud.get(id);
 		// A file with new bytes has another action in this plan.
 		if (entry.hash !== base.get(id).localHash || item.version !== base.get(id).version) continue;
-		if (!nobody_expects(action.from, id)) continue;
 		const to = join_path(parent_of(action.from), item.name);
 		diskActions.push({ do: "rename", id, from: entry.path, to, ...must_find(entry), folderFileId: folder_file_id(to) });
+	}
+
+	// True when the item waits for something on hold: at its wanted path, or for a folder that it goes into and that is
+	// not here yet. When it is parked then, it keeps the parked name.
+	const waitsFor = new Map([...wantedBy].map(([there, wants]) => [wants, there]));
+	function is_stuck(id) {
+		const seen = new Set();
+		for (let each = id; each != null && !seen.has(each);) {
+			if (held.has(each) || stuck.has(each)) return true;
+			seen.add(each);
+			const parentId = cloud.get(each)?.parentId;
+			each = waitsFor.get(each) ?? (at.has(parentId) ? null : parentId);
+		}
+		return false;
 	}
 
 	// Items that want each other's paths in a circle: give one of them a free name for a moment. Do it
@@ -1006,9 +1109,10 @@ export function plan_sync(input) {
 			const entry = at.get(id);
 			if (parked.has(id) || held.has(id) || base.get(id).localPlace?.parked) continue;
 			// A folder that is gone in the cloud can hold an item that wants to go into the folder with its name.
-			const isGone = ["trash", "away"].includes(standing(id)) && entry.kind === "folder";
+			const isGone = ["trash", "away"].includes(standing(id));
 			// Park only an item that goes to another place itself. An "unclear" item waits for the next answer.
 			if (!isGone && (!["ready", "pending"].includes(standing(id)) || place_wish(id).go !== "rename")) continue;
+			if (!isGone && is_stuck(id)) continue;
 			parked.add(id);
 			diskActions.push({ do: "park", id, from: entry.path, to: park_name(id), ...must_find(entry) });
 		}
@@ -1049,6 +1153,7 @@ function without_old_paths(diskActions, cloudActions) {
 	});
 }
 
+const notHere = { here: false, leaving: false, localPlace: null, writing: null };
 const placed = { here: true, leaving: false, localPlace: null, writing: null, sending: null, skipped: false };
 
 /**
@@ -1103,9 +1208,9 @@ export function after_action(action, done, base, cloud) {
 
 	switch (action.do) {
 		case "forget":
-		case "remove":
 		case "remove-folder":
 			return [forget(id)];
+		case "remove":
 		case "to-safety":
 			return row ? [forget(id)] : [];
 		case "settle":
@@ -1114,7 +1219,15 @@ export function after_action(action, done, base, cloud) {
 			const { version = null, cloudHash = null, localHash = null, fileId } = action;
 			const { kind, parentId, name } = item;
 			const joined = base_row({ id, kind, parentId, name, version, cloudHash, localHash, fileId, ...placed });
-			return action.instead === undefined ? [joined] : [forget(action.instead), joined];
+			if (action.instead === undefined) return [joined];
+			// What was in the old folder is in this one now. Without this, an edit in there would look like a new file.
+			const changes = [forget(action.instead), joined];
+			for (const each of base.values()) {
+				const { parentId, name, parked = false } = each.localPlace ?? each;
+				if (!each.here || parentId !== action.instead) continue;
+				changes.push(base_row({ ...each, localPlace: { parentId: id, name, parked, aside: true } }));
+			}
+			return changes;
 		}
 		case "make-folder": {
 			const { kind, parentId, name } = item;
@@ -1135,7 +1248,7 @@ export function after_action(action, done, base, cloud) {
 			// The caller keeps the hash in `fetched`. Newer bytes than the plan asked for are the new cloud version.
 			return [cloud_row({ ...item, version: done.version })];
 		case "rename":
-			return [base_row({ ...row, parentId: item.parentId, name: item.name, ...placed })];
+			return [base_row({ ...row, parentId: item.parentId, name: item.name, ...placed, sending: row.sending })];
 		case "park":
 			return [];
 		case "set-aside":
@@ -1170,7 +1283,8 @@ export function after_action(action, done, base, cloud) {
 		}
 		case "move": {
 			const { parentId, name } = action;
-			return [base_row({ ...row, parentId, name, ...placed }), cloud_row({ ...item, parentId, name })];
+			const moved = base_row({ ...row, parentId, name, ...placed, sending: row.sending });
+			return [moved, cloud_row({ ...item, parentId, name })];
 		}
 		case "trash":
 			// The items inside follow with the next plan: their folder is in the Trash now.
