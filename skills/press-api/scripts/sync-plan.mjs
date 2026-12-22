@@ -287,16 +287,19 @@ export function plan_sync(input) {
 	}
 	find_moved_folders();
 
-	// A row can be cut off from the tree when its folder has no row any more. Nobody deleted that file
-	// on purpose, so never send such an item to the Trash.
+	// A row can be cut off from the tree: its folder has no row any more, or two folders change places and each row
+	// names the other one as its folder. Nobody deleted these items on purpose, so never send them to the Trash.
 	const cutOff = new Set();
-	for (const row of base.values()) {
-		if (!row.here || seen.has(row.id)) continue;
-		seen.add(row.id);
-		cutOff.add(row.id);
-		missing.push(row);
+	for (const row of base.values()) if (row.here && !seen.has(row.id)) cutOff.add(row.id);
+	// Folders first. A file is looked for at its path when its folder is found again.
+	for (const kind of cutOff.size > 0 ? ["folder", "file"] : []) {
+		for (const id of cutOff) {
+			if (seen.has(id) || base.get(id).kind !== kind) continue;
+			seen.add(id);
+			missing.push(base.get(id));
+		}
+		find_moved_folders();
 	}
-	if (cutOff.size > 0) find_moved_folders();
 	for (const row of missing) {
 		if (row.kind !== "file" || at.has(row.id)) continue;
 		const entry = find_moved(row);
