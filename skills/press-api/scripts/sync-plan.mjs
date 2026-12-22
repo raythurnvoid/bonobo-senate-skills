@@ -446,9 +446,10 @@ export function plan_sync(input) {
 			return { go: same_place(row, item) && !row.localPlace ? "stay" : "settle" };
 		}
 
-		// Sync moved it and stopped before that was saved. This is no rename by the user.
+		// Sync moved it, or it stopped before a move was saved. This is no rename by the user.
 		const isOurMove = row.leaving && fold(expected.get(id) ?? "") !== fold(path);
-		if (!same_place(row, item) || row.localPlace?.parked || isOurMove) return { go: "rename" };
+		const { parked, aside } = row.localPlace ?? {};
+		if (!same_place(row, item) || parked || aside || isOurMove) return { go: "rename" };
 		if (parentId === item.parentId && fold(name) === fold(item.name)) return { go: "stay" };
 		if (!sends_place(item)) return { go: "rename" };
 
@@ -662,12 +663,16 @@ export function plan_sync(input) {
 		return nobody;
 	}
 
+	// Paths that this plan sets aside.
+	const asidePaths = new Set();
+
 	// Look at a path that an item wants: `free`, taken by `entry` (`other` is its item), `waitsFor` the item that
 	// is there, or empty: not now.
 	function claim(path, id) {
 		if (is_unsure(path)) return {};
 		const entry = entry_at(path);
 		if (!entry) return nobody_expects(path, id) ? { free: true } : {};
+		if (asidePaths.has(entry.path)) return {};
 		const other = owner.get(entry.path);
 		if (other === id) return { free: true };
 		if (other === undefined) return entry_held(entry) ? {} : { entry };
@@ -682,7 +687,6 @@ export function plan_sync(input) {
 	}
 
 	const newNames = new Set();
-	const asidePaths = new Set();
 	function set_aside(entry, id, forget) {
 		// An edited file in the Trash can leave a parked name and also be in the way of another item.
 		if (asidePaths.has(entry.path)) return;
@@ -696,7 +700,12 @@ export function plan_sync(input) {
 			if (folders.get(folder).has(fold(name)) || newNames.has(fold(to))) continue;
 			if (cloud_id_at(to) !== undefined) continue;
 			newNames.add(fold(to));
-			diskActions.push({ do: "set-aside", id, from: entry.path, to, ...must_find(entry), forget });
+			const action = { do: "set-aside", id, from: entry.path, to, ...must_find(entry), forget };
+			// Without its row, a folder that must stay here would be sent as a new folder. When the caller lost access
+			// to it, the files inside with a skipped name would follow later, into a folder that is open for others.
+			const isKept = entry.kind === "folder" && id !== undefined && gone_folder_wish(id) === "kept";
+			if (isKept) action.localPlace = { ...place_here({ path: to }), aside: true };
+			diskActions.push(action);
 			return;
 		}
 	}
@@ -1131,6 +1140,7 @@ export function after_action(action, done, base, cloud) {
 			return [];
 		case "set-aside":
 			if (!row) return [];
+			if (action.localPlace) return [base_row({ ...row, leaving: false, localPlace: action.localPlace })];
 			return action.forget ? [forget(id)] : [base_row({ ...row, here: false, leaving: false, localPlace: null })];
 		case "save":
 			return [
