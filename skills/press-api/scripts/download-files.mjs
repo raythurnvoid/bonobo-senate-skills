@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-function problem(code, message) {
+export function problem(code, message) {
 	return Object.assign(new Error(message), { code });
 }
 
@@ -13,12 +13,12 @@ function hash(value) {
 	return createHash("sha256").update(value).digest("hex");
 }
 
-function stat(file) {
+export function stat(file) {
 	return fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
 // Walk from the root each time. A directory checked during listing may be a junction by download time.
-function directory(dir, create = false) {
+export function directory(dir, create = false) {
 	const root = path.parse(dir).root;
 	let current = root;
 	for (const name of dir.slice(root.length).split(path.sep).filter(Boolean)) {
@@ -133,20 +133,27 @@ export async function download_status(destination) {
 	return summary;
 }
 
+/**
+ * Say why this disk cannot hold a name. `null` when it can.
+ */
+export function local_name_problem(name) {
+	if (!name || name === "." || name === ".." || /[\\/:\x00-\x1f]/u.test(name)) return "File has an unsafe local name.";
+	if (
+		process.platform === "win32" &&
+		(/[<>"|?*]|[. ]$/u.test(name) || /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu.test(name))
+	) {
+		return "File name cannot be used on Windows.";
+	}
+	return null;
+}
+
 function local_path(destination, source, remote) {
 	const prefix = source === "/" ? "/" : source + "/";
 	if (!remote.startsWith(prefix)) throw problem("unsafe_path", "File is outside the requested folder.");
 	const names = remote.slice(prefix.length).split("/");
 	for (const name of names) {
-		if (!name || name === "." || name === ".." || /[\\:\x00-\x1f]/u.test(name)) {
-			throw problem("unsafe_path", "File has an unsafe local name.");
-		}
-		if (
-			process.platform === "win32" &&
-			(/[<>"|?*]|[. ]$/u.test(name) || /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu.test(name))
-		) {
-			throw problem("unsafe_path", "File name cannot be used on Windows.");
-		}
+		const message = local_name_problem(name);
+		if (message) throw problem("unsafe_path", message);
 	}
 	return path.join(destination, ...names);
 }

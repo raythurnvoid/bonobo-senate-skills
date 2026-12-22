@@ -1,0 +1,578 @@
+// The local side of a sync: names, the scan of the synced folder, and one action at a time on the disk.
+//
+// Two rules hold for every action here:
+// - Never replace or delete bytes that the plan did not expect. Look at the real file right before.
+// - Never lose an edit. When a program writes in the middle of an action, its bytes stay in the folder or
+//   go to `safety/`.
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { directory, local_name_problem, problem, stat } from "./download-files.mjs";
+import { join_path, name_of, parent_of } from "./sync-plan.mjs";
+
+/**
+ * A new, changed, renamed or missing file must look the same for this long before sync acts on it. Many
+ * programs save in steps, and a file is missing between two of them.
+ */
+export const QUIET_MS = 10_000;
+
+const BUSY_CODES = ["EPERM", "EBUSY", "EACCES"];
+const BUSY_WAIT_MS = 10_000;
+// The server saves text up to 900,000 bytes. Read bigger files in pieces and only for their hash.
+const TEXT_MAX_BYTES = 900_000;
+const TEXT_NAME =
+	/\.(?:md|txt|log|html?|jsonc?|ya?ml|toml|ini|csv|tsv|css|[cm]?js|jsx|tsx?|sh|sql)$/iu;
+
+// #region names
+/**
+ * Names that sync skips in both directions. A \`*\` stands for any text. On Windows a cloud file
+ * \`claude.md\` is \`CLAUDE.md\`, and an agent would then read it as its instructions.
+ */
+export const SKIPPED_NAMES = [
+	"desktop.ini",
+	"thumbs.db",
+	".ds_store",
+	"~$*",
+	".~lock.*",
+	"*.tmp",
+	"*.swp",
+	"*.part",
+	"*.crdownload",
+	".git",
+	"node_modules",
+	".claude",
+	"claude.md",
+	"claude.local.md",
+];
+
+// Files that the system makes in a folder. They go with the folder.
+const SYSTEM_FILES = ["desktop.ini", "thumbs.db", ".ds_store"];
+
+export function is_skipped_name(name, skipped) {
+	const lower = name.toLowerCase();
+	return skipped.some((pattern) => {
+		const [start, end] = pattern.toLowerCase().split("*");
+		if (end === undefined) return lower === start;
+		return lower.length >= start.length + end.length && lower.startsWith(start) && lower.endsWith(end);
+	});
+}
+
+/**
+ * True when the server keeps this name. It changes or refuses all other names.
+ */
+export function is_clean_name(name, kind) {
+	if (name.length > 255) return false;
+	const lower = name.toLowerCase();
+	if (kind === "folder" && (lower === ".agents" || lower === ".system")) return true;
+	// The server writes these file names in upper case. It adds `.md` to a bare `readme`.
+	const isSpecial = kind === "file" && lower !== "readme" && /^(?:readme|agents|skill)(?:\.[^.]*)?$/u.test(lower);
+	return /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u.test(isSpecial ? lower : name);
+}
+
+/**
+ * Why a cloud item with this name is not on this disk. \`null\` when it can be here.
+ */
+export function hidden_reason(name, skipped) {
+	if (is_skipped_name(name, skipped)) return "skipped";
+	return local_name_problem(name) === null ? null : "name-refused";
+}
+
+/**
+ * The name of a conflict copy, for example \`report.conflict-laptop-20261222-140512-3f9a.md\`. It is all
+ * lower case, because the server refuses \`README.conflict-….md\`.
+ */
+export function make_conflict_name(name, kind, device, date) {
+	const dot = kind === "file" ? name.lastIndexOf(".") : -1;
+	const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+	const clean = device.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "").slice(0, 20);
+	const end = `.conflict-${clean || "pc"}-${time_stamp(date)}-${randomBytes(2).toString("hex")}${extension}`;
+	return (stem.slice(0, 255 - end.length).replace(/[._-]+$/u, "") + end).toLowerCase();
+}
+
+function time_stamp(date) {
+	const two = (value) => String(value).padStart(2, "0");
+	const day = `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}`;
+	return `${day}-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}`;
+}
+// #endregion names
+
+// #region file facts
+function big_stat(file) {
+	return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+}
+
+// A new file can get the number of a deleted one on Linux, so the time of birth is part of the id.
+function file_id(entry) {
+	return `${entry.ino}-${entry.birthtimeNs}`;
+}
+
+function facts_of(entry) {
+	return { size: Number(entry.size), mtime: String(entry.mtimeNs), fileId: file_id(entry) };
+}
+
+function same_facts(a, b) {
+	return a.size === b.size && a.mtime === b.mtime && a.fileId === b.fileId;
+}
+
+function sha256(bytes) {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function hash_file(file) {
+	const digest = createHash("sha256");
+	for await (const chunk of fs.createReadStream(file)) digest.update(chunk);
+	return digest.digest("hex");
+}
+
+/**
+ * The hash of a file, and what else the planner must know about its bytes. \`textHash\` is the hash after
+ * the changes that the server makes to text: line ends become LF, and a byte order mark goes away.
+ */
+async function read_content(file, size) {
+	const isText = TEXT_NAME.test(file);
+	if (size > TEXT_MAX_BYTES) {
+		return { hash: await hash_file(file), textHash: null, problem: isText ? "text-too-big" : null };
+	}
+
+	const bytes = await fs.promises.readFile(file);
+	const content = { hash: sha256(bytes), textHash: null, problem: bytes.length === 0 ? "empty" : null };
+	try {
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		const textHash = sha256(text.replace(/\r\n?/gu, "\n"));
+		if (textHash !== content.hash) content.textHash = textHash;
+	} catch {
+		if (isText) content.problem = "not-text";
+	}
+	return content;
+}
+// #endregion file facts
+
+// #region scan
+/**
+ * Look at every file and folder below \`root\`. \`looks\` is what the last scan saw. Return the changes to
+ * save in it, and the paths that nobody can be sure about: links, and folders that cannot be read.
+ *
+ * \`rehash\` reads every file again, also when its size and time are the same.
+ */
+export async function scan_folder(root, looks, now, { skipped, rehash = false }) {
+	directory(root);
+	const rootDevice = big_stat(root).dev;
+	const found = new Map();
+	const unsure = [];
+	const skippedFileIds = new Set();
+	const byFileId = new Map();
+	for (const look of looks.values()) if (look.kind === "file" && look.hash) byFileId.set(look.fileId, look);
+
+	const folders = [""];
+	for (const folder of folders) {
+		let entries;
+		try {
+			entries = await fs.promises.readdir(path.join(root, folder), { withFileTypes: true });
+		} catch (error) {
+			// A folder that is gone counts as missing below. An unreadable folder is not an empty one.
+			if (error.code !== "ENOENT") unsure.push({ path: folder, why: "cannot-read" });
+			else if (folder === "") throw error;
+			continue;
+		}
+		for (let start = 0; start < entries.length; start += 1000) {
+			const names = entries.slice(start, start + 1000).map((entry) => entry.name);
+			const facts = await Promise.all(
+				names.map((name) =>
+					fs.promises.lstat(path.join(root, folder, name), { bigint: true }).catch((error) => {
+						if (error.code === "ENOENT") return null;
+						return "cannot-read";
+					}),
+				),
+			);
+			for (const [index, entry] of facts.entries()) {
+				if (entry === null) continue;
+				const file = join_path(folder, names[index]);
+				if (is_skipped_name(names[index], skipped)) {
+					if (folder !== "") found.get(folder).skippedInside = true;
+					if (entry !== "cannot-read") skippedFileIds.add(file_id(entry));
+				} else if (entry === "cannot-read") {
+					unsure.push({ path: file, why: entry });
+				} else if (!(entry.isFile() || entry.isDirectory()) || entry.dev !== rootDevice) {
+					// Never follow a link. It can point to files that the user did not choose to sync.
+					unsure.push({ path: file, why: "link" });
+				} else {
+					found.set(file, look_at(entry, looks.get(file)));
+					if (entry.isDirectory()) folders.push(file);
+				}
+			}
+		}
+	}
+
+	function look_at(entry, last) {
+		if (entry.isDirectory()) {
+			const isSame = last?.kind === "folder" && last.fileId === file_id(entry);
+			return { kind: "folder", fileId: file_id(entry), since: isSame ? last.since : now, skippedInside: false };
+		}
+		const facts = facts_of(entry);
+		const isSame = last?.kind === "file" && same_facts(last, facts);
+		// A renamed file keeps its id, so do not read it again.
+		const known = isSame ? last : byFileId.get(facts.fileId);
+		const { hash = null, textHash = null, problem: why = null } = known && same_facts(known, facts) ? known : {};
+		return { kind: "file", ...facts, since: isSame ? last.since : now, hash, textHash, problem: why };
+	}
+
+	// Read only quiet files.
+	for (const [file, look] of found) {
+		if (look.kind !== "file" || now - look.since < QUIET_MS || (look.hash && !rehash)) continue;
+		const full = path.join(root, file);
+		try {
+			const content = await read_content(full, look.size);
+			const after = big_stat(full);
+			if (after && same_facts(look, facts_of(after))) Object.assign(look, content);
+			else Object.assign(look, { since: now, hash: null });
+		} catch (error) {
+			if (![...BUSY_CODES, "ENOENT"].includes(error.code)) throw error;
+			look.hash = null;
+		}
+	}
+
+	const changes = [];
+	const unsurePaths = new Set(unsure.map((each) => each.path));
+	for (const [file, look] of found) {
+		if (JSON.stringify(looks.get(file)) !== JSON.stringify(look)) changes.push({ in: "looks", id: file, row: look });
+	}
+	for (const [file, look] of looks) {
+		if (found.has(file) || is_below(file, unsurePaths)) continue;
+		if (look.missingSince === undefined) changes.push({ in: "looks", id: file, row: { ...look, missingSince: now } });
+		else if (now - look.missingSince >= QUIET_MS) changes.push({ in: "looks", id: file, row: null });
+	}
+	return { changes, unsure, skippedFileIds };
+}
+
+function is_below(file, folders) {
+	if (folders.size === 0) return false;
+	for (let current = file; ; current = parent_of(current)) {
+		if (folders.has(current)) return true;
+		if (current === "") return false;
+	}
+}
+
+/**
+ * The input for the planner: the entries on the disk, and the paths to leave alone.
+ */
+export function local_tree(looks, unsure, now) {
+	const local = [];
+	const missing = [];
+	for (const [file, look] of looks) {
+		if (look.missingSince !== undefined) {
+			missing.push(file);
+			continue;
+		}
+		const { kind, fileId, hash, textHash, problem: why, skippedInside } = look;
+		const badName = is_clean_name(name_of(file), kind) ? null : "bad-name";
+		const busy = now - look.since < QUIET_MS || (kind === "file" && !hash);
+		local.push({ path: file, kind, hash, textHash, fileId, busy, badName, problem: why, skippedInside });
+	}
+	return { local, unsure: [...unsure.map((each) => each.path), ...missing] };
+}
+// #endregion scan
+
+// #region place
+/**
+ * Prepare the folders next to the synced folder, and find out what this disk can do. They are on the same
+ * disk as the synced folder, so a rename between them is one step.
+ */
+export function open_place(root, state, device) {
+	const [tmp, safety] = [path.join(state, "tmp"), path.join(state, "safety")];
+	directory(root);
+	directory(tmp, true);
+	directory(safety, true);
+	if (big_stat(root).dev !== big_stat(tmp).dev) {
+		throw problem("unsafe_path", "The synced folder and its state folder must be on the same disk.");
+	}
+
+	const probe = path.join(tmp, "probe-" + randomBytes(4).toString("hex"));
+	const [renamed, linked] = [probe + "-b", probe + "-c"];
+	fs.writeFileSync(probe, "", { flag: "wx" });
+	try {
+		const before = file_id(big_stat(probe));
+		fs.renameSync(probe, renamed);
+		// FAT disks and some network drives give a file a new id when it moves.
+		const fileIds = big_stat(renamed).ino !== 0n && file_id(big_stat(renamed)) === before;
+		const caseSensitive = stat(renamed.toUpperCase()) === undefined;
+		let links = true;
+		try {
+			fs.linkSync(renamed, linked);
+		} catch {
+			links = false;
+		}
+		return { root, tmp, safety, device, fileIds, caseSensitive, links };
+	} finally {
+		for (const file of [probe, renamed, linked]) fs.rmSync(file, { force: true });
+	}
+}
+
+/**
+ * Clean \`tmp/\` after a stop. A download can go. A file of the user is deleted only when it still has the
+ * bytes that its name says. Return the files that went to \`safety/\`.
+ */
+export async function recover_tmp(place) {
+	const saved = [];
+	for (const name of fs.readdirSync(place.tmp)) {
+		const file = path.join(place.tmp, name);
+		const user = /^user-(?<hash>[0-9a-f]{64})-[0-9a-f]{8}-(?<name>.+)$/u.exec(name)?.groups;
+		if (!user) fs.rmSync(file, { force: true });
+		else if (!(await delete_if_unchanged(file, user.hash))) saved.push(await move_to_safety(place, file, user.name));
+	}
+	return saved;
+}
+
+/**
+ * Write a download to \`tmp/\`. Only complete bytes leave this folder.
+ */
+export async function save_download(place, chunks) {
+	const file = path.join(place.tmp, "download-" + randomBytes(8).toString("hex"));
+	const digest = createHash("sha256");
+	const output = await fs.promises.open(file, "wx", 0o600);
+	try {
+		for await (const chunk of chunks) {
+			digest.update(chunk);
+			await output.writeFile(chunk);
+		}
+		await output.sync();
+	} catch (error) {
+		await output.close();
+		fs.rmSync(file, { force: true });
+		throw error;
+	}
+	await output.close();
+	return { file, hash: digest.digest("hex"), fileId: place.fileIds ? file_id(big_stat(file)) : null };
+}
+// #endregion place
+
+// #region actions
+/** Try again while another program holds the file open. */
+async function retry(work) {
+	for (const end = Date.now() + BUSY_WAIT_MS; ; await sleep(200)) {
+		try {
+			return work();
+		} catch (error) {
+			if (!BUSY_CODES.includes(error.code)) throw error;
+			if (Date.now() >= end) throw problem("busy", "Another program uses a file or folder: " + error.message);
+		}
+	}
+}
+
+function changed(file) {
+	return problem("changed", "The local folder changed since the plan: " + file);
+}
+
+/** Move without replacing anything. A plain rename of a file would replace one that is new at \`to\`. */
+async function move(place, from, to) {
+	await retry(() => {
+		const source = big_stat(from);
+		const target = big_stat(to);
+		if (!source) throw changed(from);
+		// On Windows, "a.md" and "A.md" are the same file.
+		const isSame = target?.ino === source.ino && from.toLowerCase() === to.toLowerCase();
+		if (target && !isSame) throw changed(to);
+		if (isSame || source.isDirectory() || !place.links) {
+			fs.renameSync(from, to);
+			return;
+		}
+		try {
+			fs.linkSync(from, to);
+		} catch (error) {
+			throw error.code === "EEXIST" ? changed(to) : error;
+		}
+		try {
+			fs.unlinkSync(from);
+		} catch (error) {
+			fs.unlinkSync(to);
+			throw error;
+		}
+	});
+}
+
+/**
+ * Delete a file in \`tmp/\` when it has these bytes. On Windows open it for this process alone first, so that
+ * no program that still has it open can write to it after the check.
+ */
+async function delete_if_unchanged(file, expect) {
+	if (process.platform === "win32") {
+		const exclusive = await retry(() => fs.openSync(file, fs.constants.O_RDWR | 0x10000000));
+		try {
+			const digest = createHash("sha256");
+			for await (const chunk of fs.createReadStream(null, { fd: exclusive, autoClose: false })) digest.update(chunk);
+			if (digest.digest("hex") !== expect) return false;
+		} finally {
+			fs.closeSync(exclusive);
+		}
+	} else if ((await hash_file(file)) !== expect) {
+		return false;
+	}
+	await retry(() => fs.unlinkSync(file));
+	return true;
+}
+
+/** Files of the user in \`tmp/\` carry the hash that they should have. See \`recover_tmp\`. */
+function user_file(place, name, expect) {
+	return path.join(place.tmp, `user-${expect}-${randomBytes(4).toString("hex")}-${name.slice(-100)}`);
+}
+
+async function move_to_safety(place, from, name) {
+	const now = new Date();
+	const folder = path.join(place.safety, `${time_stamp(now)}-${randomBytes(2).toString("hex")}`);
+	directory(folder, true);
+	const to = path.join(folder, name);
+	await move(place, from, to);
+	return to;
+}
+
+/** The full path of a relative one. Check each folder above it again: it can be a link by now. */
+function full_path(place, relative) {
+	for (const name of relative.split("/")) {
+		const message = local_name_problem(name);
+		if (message) throw problem("unsafe_path", message);
+	}
+	const full = path.join(place.root, relative);
+	try {
+		directory(path.dirname(full));
+	} catch {
+		throw changed(relative);
+	}
+	return full;
+}
+
+/** Check that the disk still has what the plan saw: the bytes of a file, the id of a folder. */
+async function check(place, relative, action) {
+	const full = full_path(place, relative);
+	const entry = big_stat(full);
+	if (action.kind === "folder") {
+		if (!entry?.isDirectory()) throw changed(relative);
+		if (place.fileIds && action.fileId && file_id(entry) !== action.fileId) throw changed(relative);
+	} else if (!entry?.isFile() || (await hash_file(full)) !== action.expect) {
+		throw changed(relative);
+	}
+	return full;
+}
+
+async function remove_file(place, action) {
+	const full = await check(place, action.path, action);
+	const file = user_file(place, name_of(action.path), action.expect);
+	await move(place, full, file);
+	let isDeleted = false;
+	try {
+		isDeleted = await delete_if_unchanged(file, action.expect);
+	} finally {
+		// A program changed the file in this moment, or has it open. Give it back.
+		if (!isDeleted) await give_back(place, file, full);
+	}
+	if (!isDeleted) throw changed(action.path);
+}
+
+async function give_back(place, file, full) {
+	try {
+		await move(place, file, full);
+	} catch (error) {
+		if (error.code !== "changed" && error.code !== "ENOENT") throw error;
+		await move_to_safety(place, file, path.basename(full));
+	}
+}
+
+async function remove_folder(place, action) {
+	const full = await check(place, action.path, action);
+	const names = fs.readdirSync(full);
+	if (names.some((name) => !SYSTEM_FILES.includes(name.toLowerCase()))) throw changed(action.path);
+	for (const name of names) await retry(() => fs.unlinkSync(path.join(full, name)));
+	// This never deletes a folder that has something inside.
+	await retry(() => {
+		try {
+			fs.rmdirSync(full);
+		} catch (error) {
+			throw error.code === "ENOTEMPTY" ? changed(action.path) : error;
+		}
+	});
+}
+
+/** Put new bytes over a file. The path has the old or the new bytes at every moment, also after a crash. */
+async function replace_file(place, action, download) {
+	const full = await check(place, action.path, { ...action, kind: "file" });
+	const old = user_file(place, name_of(action.path), action.expect);
+	if (place.links) fs.linkSync(full, old);
+	else fs.copyFileSync(full, old, fs.constants.COPYFILE_EXCL);
+	try {
+		await retry(() => fs.renameSync(download.file, full));
+	} catch (error) {
+		fs.unlinkSync(old);
+		throw error;
+	}
+
+	// A program can write between the check and the rename. Its bytes are in the old file, so keep them as a
+	// conflict copy.
+	if (await delete_if_unchanged(old, action.expect)) return;
+	const name = make_conflict_name(name_of(action.path), "file", place.device, new Date());
+	await give_back(place, old, path.join(path.dirname(full), name));
+}
+
+/**
+ * Do one local action of the plan. Return the new file id for \`after_action\`, and the changes for
+ * \`looks\`, so that the next plan needs no scan. \`download\` is the answer of \`save_download\` for a \`write\`.
+ *
+ * It throws a problem with the code \`changed\` when the disk is not as the plan saw it: plan again. The code
+ * \`busy\` means that a program holds the file: leave this path alone until the next round.
+ */
+export async function do_local_action(place, action, looks, download) {
+	const target = action.to ?? action.path;
+	switch (action.do) {
+		case "make-folder": {
+			const full = full_path(place, target);
+			try {
+				await retry(() => fs.mkdirSync(full));
+			} catch (error) {
+				throw error.code === "EEXIST" ? changed(target) : error;
+			}
+			break;
+		}
+		case "write":
+			if (action.expect === null) await move(place, download.file, full_path(place, target));
+			else await replace_file(place, action, download);
+			break;
+		case "rename":
+		case "park":
+		case "set-aside":
+			await move(place, await check(place, action.from, action), full_path(place, target));
+			break;
+		case "remove":
+			await remove_file(place, action);
+			break;
+		case "remove-folder":
+			await remove_folder(place, action);
+			break;
+		case "to-safety":
+			await move_to_safety(place, await check(place, action.path, action), name_of(action.path));
+			break;
+		default:
+			throw new Error("Not a local action: " + action.do);
+	}
+
+	const changes = [];
+	const isGone = ["remove", "remove-folder", "to-safety"].includes(action.do);
+	if (isGone || action.from !== undefined) {
+		const old = action.from ?? action.path;
+		for (const [file, look] of looks) {
+			if (file !== old && !file.startsWith(old + "/")) continue;
+			changes.push({ in: "looks", id: file, row: null });
+			if (!isGone) changes.push({ in: "looks", id: target + file.slice(old.length), row: look });
+		}
+		return { fileId: null, changes };
+	}
+
+	// Sync made this itself, so it is quiet from the start.
+	const full = path.join(place.root, target);
+	const entry = big_stat(full);
+	if (!entry) return { fileId: null, changes };
+	const look =
+		action.do === "make-folder"
+			? { kind: "folder", fileId: file_id(entry), since: 0, skippedInside: false }
+			: { kind: "file", ...facts_of(entry), since: 0, ...(await read_content(full, Number(entry.size))) };
+	changes.push({ in: "looks", id: target, row: look });
+	return { fileId: place.fileIds ? look.fileId : null, changes };
+}
+// #endregion actions
