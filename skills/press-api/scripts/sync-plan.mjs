@@ -185,7 +185,7 @@ export function plan_sync(input) {
 		owner.set(entry.path, row.id);
 	}
 
-	const diskIds = new Set();
+	const diskIds = new Set(input.skippedFileIds);
 	for (const entry of local) if (entry.fileId != null) diskIds.add(entry.fileId);
 	const knownIds = new Set();
 	for (const row of base.values()) if (row.here && row.fileId != null) knownIds.add(row.fileId);
