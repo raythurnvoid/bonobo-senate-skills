@@ -239,6 +239,16 @@ export function plan_sync(input) {
 		if (entry) match(row, entry);
 	}
 
+	// The user can put a file over another known file. Then two rows have its file id. Clear the id of the old
+	// row while the path still tells which one is right.
+	const idOfFile = new Map();
+	for (const [id, entry] of at) if (entry.fileId != null) idOfFile.set(entry.fileId, id);
+	for (const row of base.values()) {
+		const id = row.fileId == null ? undefined : idOfFile.get(row.fileId);
+		if (id !== undefined && id !== row.id && row.here)
+			records.push({ do: "settle", id: row.id, patch: { fileId: null } });
+	}
+
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
 	// that somebody is writing, or a file that is missing for the first time.
 	const held = new Set();
