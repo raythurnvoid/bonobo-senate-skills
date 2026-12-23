@@ -42,7 +42,10 @@ export function local_failure(error) {
 	);
 }
 
-export async function transfer(origin, target, item, store) {
+/**
+ * Load one file from storage. `idleMs`: stop when nothing comes for this long. The error then has it as `waitedMs`.
+ */
+export async function transfer(origin, target, item, store, idleMs = 90_000) {
 	let url;
 	try {
 		url = new URL(target.url);
@@ -57,7 +60,7 @@ export async function transfer(origin, target, item, store) {
 
 	// Stop a stalled connection while allowing a large file to take as long as it needs.
 	const controller = new AbortController();
-	const idle = setTimeout(() => controller.abort(), 90_000).unref();
+	const idle = setTimeout(() => controller.abort(), idleMs).unref();
 	let response;
 	try {
 		response = await fetch(url, {
@@ -85,6 +88,9 @@ export async function transfer(origin, target, item, store) {
 			body,
 			length !== null && !response.headers.get("content-encoding") ? Number(length) : undefined,
 		);
+	} catch (error) {
+		if (controller.signal.aborted) error.waitedMs = idleMs;
+		throw error;
 	} finally {
 		clearTimeout(idle);
 		controller.abort();
@@ -113,7 +119,10 @@ export function open_source({ origin, source, post, record, report }) {
 		tokens = Math.max(0, Math.min(BATCH_SIZE, tokens + (lastCharge - now) / MS_PER_FILE) - count);
 	}
 
-	async function request(route, body, paths = [source]) {
+	/**
+	 * `serverTries`: how often to ask when the server answers 5xx.
+	 */
+	async function request(route, body, paths = [source], serverTries = MAX_ATTEMPTS) {
 		for (let attempt = 1; ; attempt++) {
 			if (route === "files/download-urls") await pace(body.fileNodeIds.length);
 			let detail = "";
@@ -131,7 +140,10 @@ export function open_source({ origin, source, post, record, report }) {
 			const error = result
 				? api_failure(route, result)
 				: failure(route, "network_error", "Could not reach the API or read its answer" + detail + ".");
-			const retry = attempt < MAX_ATTEMPTS && (!result || result.status >= 500 || error.code === "rate_limited");
+			const retry =
+				result?.status >= 500
+					? attempt < serverTries
+					: attempt < MAX_ATTEMPTS && (!result || error.code === "rate_limited");
 			const split = route === "files/download-urls" && result?.status === 403 && paths.length > 1;
 			for (const path of paths) await record(error, path, attempt, retry || split);
 			if (!retry) throw error;

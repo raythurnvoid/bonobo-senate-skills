@@ -3,6 +3,7 @@
 // Every table is also in memory, because the planner needs all of it. A change goes to the disk first. So a
 // stop at any moment leaves the state from before or after the change, never half of it.
 
+import path from "node:path";
 import { problem } from "./download-files.mjs";
 
 const FORMAT = 1;
@@ -20,7 +21,8 @@ async function open_database(file) {
 	// Node 26 calls the class `Database`.
 	const Database = sqlite?.Database ?? sqlite?.DatabaseSync;
 	if (!Database) throw problem("old_node", "Sync needs Node.js 22.13 or newer. This is " + process.version + ".");
-	return new Database(file);
+	// SQLite cannot open a long Windows path without the `\\?\` in front.
+	return new Database(path.toNamespacedPath(file));
 }
 
 /**

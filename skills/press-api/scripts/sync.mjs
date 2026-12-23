@@ -2,21 +2,25 @@
 //
 // `sync-plan.mjs` decides what to do, `sync-files.mjs` does it on the disk, and `sync-state.mjs` remembers it.
 // This file asks the server, runs the actions, and stops when it is not sure that both folders are the right ones.
+//
+// One rule holds for every item that cannot be done now, for example an open file: it never stops, hides or delays the
+// others for long. The round always ends, frees the lock, and names each such item with its reason.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { directory, lock, problem, stat } from "./download-files.mjs";
 import { BATCH_SIZE, failure, local_failure, MAX_ATTEMPTS, open_source, transfer } from "./download.mjs";
 import {
 	do_local_action,
+	drop_file,
 	finish_move,
 	hidden_reason,
 	is_skipped_name,
 	local_tree,
 	make_conflict_name,
 	open_place,
+	pause,
 	QUIET_MS,
 	recover_tmp,
 	save_download,
@@ -30,13 +34,15 @@ const STATE_END = ".bonobo-sync";
 // The server answers at most 100 paths per files/stat call.
 const STAT_BATCH_SIZE = 100;
 const TRANSFERS = 4;
+// A download may be silent for this long. The second number is for a round that has waited enough.
+const [SILENT_MS, SHORT_SILENT_MS] = [30_000, 10_000];
 // How often one look at the folder waits for files that somebody is writing. A round can look more than one time.
 const MAX_WAITS = 3;
 // How often an action may find another disk than the plan saw. After that, the next round tries again.
 const MAX_CHANGED = 3;
 
 // These notes can go away by themselves. The round is not complete while there is one.
-const WAITING = ["pending", "busy", "changed", "cannot-read", "not-downloaded"];
+const WAITING = ["pending", "busy", "changed", "cannot-read", "not-downloaded", "no-space", "failed"];
 
 // Agents on this computer follow these files, and other people can write them.
 const AGENT_FILE = /(?:^|\/)(?:agents\.md|\.agents\/.+|[^/]+\.(?:sh|ps1|bat|cmd|[cm]?js|ts|py))$/iu;
@@ -44,6 +50,24 @@ const AGENT_FILE = /(?:^|\/)(?:agents\.md|\.agents\/.+|[^/]+\.(?:sh|ps1|bat|cmd|
 function is_state_folder(folder) {
 	const end = path.extname(folder);
 	return (process.platform === "win32" ? end.toLowerCase() : end) === STATE_END;
+}
+
+/**
+ * Say if a failed call to the API belongs to the whole round. Then the round stops.
+ *
+ * One file can break a call that asks for many files, and then the server answers 5xx. Everything else that a failed
+ * call can say is about the key, the network, the pace, or a server that sync does not understand.
+ */
+function stops_round(error) {
+	return !(error.status >= 500);
+}
+
+/**
+ * The note in the report for an item that waits for the next round. `failed` has the code of the error.
+ */
+function note_of(error, where, other = "failed") {
+	const why = { busy: "busy", changed: "changed", ENOSPC: "no-space" }[error.code] ?? other;
+	return { why, path: where, ...(why === "failed" ? { code: local_failure(error).code } : {}) };
 }
 
 /**
@@ -106,9 +130,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	// Items and paths that this round leaves alone, with the note for the report.
 	const left = new Map();
 	const changedCounts = new Map();
-	// The problem when the disk has no space for the new files. Then nothing more is loaded in this round, but all other
-	// actions still run: a file whose access is lost must go.
-	let noSpace = null;
+	// The problem when no file can be loaded: the disk has no space, or nothing comes from the server. Then nothing more
+	// is loaded in this round, but all other actions still run: a file whose access is lost must go.
+	let noLoads = null;
 	let isSizeShown = false;
 
 	function record(error, where, attempt, retry) {
@@ -118,9 +142,18 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
+	 * An action failed. A full disk is a problem of all loads. Every other problem belongs to this item alone: it waits
+	 * for the next round, and the others go on.
+	 */
+	function leave(action, error, why) {
+		if (error.code === "ENOSPC") noLoads = error;
+		left.set(key_of(action), note_of(error, action.path ?? action.from, why));
+	}
+
+	/**
 	 * A missing, empty or other folder must not look like a folder in which the user deleted everything.
 	 */
-	function check_folder(saved) {
+	async function check_folder(saved) {
 		const help =
 			" Put the folder back. To start a new sync, first rename " +
 			destination +
@@ -128,7 +161,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			". Its folder safety can hold files of yours.";
 		if (!stat(destination)) throw problem("folder_lost", "The synced folder is missing: " + destination + "." + help);
 		directory(destination);
-		place = open_place(destination, destination + STATE_END, settings.device);
+		place = await open_place(destination, destination + STATE_END, settings.device);
 		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped);
 		if (hasFiles && fs.readdirSync(destination).length === 0) {
 			throw problem("folder_lost", "The synced folder is empty: " + destination + "." + help);
@@ -160,10 +193,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				const message = what + " is not the one that was synced here before. Nothing was changed.";
 				throw problem("other_source", message + help);
 			}
-			check_folder(saved);
+			await check_folder(saved);
 		} else {
 			directory(destination, true);
-			place = open_place(destination, destination + STATE_END, settings.device);
+			place = await open_place(destination, destination + STATE_END, settings.device);
 		}
 		const about = { identity, rootFileId: place.rootFileId, ...settings };
 		if (!isDeepStrictEqual(saved, about)) state.save([{ in: "about", id: "sync", row: about }]);
@@ -175,13 +208,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * Clean up after a round that was stopped in the middle.
 	 */
 	async function recover() {
-		const { saved, busy } = await recover_tmp(place, state.looks);
+		const { saved, stuck } = await recover_tmp(place, state.looks);
 		report.safety.push(...saved);
-		for (const name of busy) report.notes.push({ why: "busy", path: name });
 		const move = state.about.get("move");
-		if (!move) return;
-		await finish_move(place, move);
-		state.save([{ in: "about", id: "move", row: null }]);
+		if (move) {
+			await finish_move(place, move).catch((error) => stuck.push({ path: move.from, error }));
+			state.save([{ in: "about", id: "move", row: null }]);
+		}
+		for (const { path: name, error } of stuck) report.notes.push(note_of(error, name));
 	}
 
 	function cloud_item(item) {
@@ -276,7 +310,16 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		for (let start = 0; start < asked.length; start += STAT_BATCH_SIZE) {
 			const batch = asked.slice(start, start + STAT_BATCH_SIZE);
 			const paths = batch.map((item) => (source === "/" ? "/" : source + "/") + cloud_path(item.id));
-			const answers = (await request("files/stat", { paths }))?.items;
+			let answers;
+			try {
+				answers = (await request("files/stat", { paths }))?.items;
+			} catch (error) {
+				if (stops_round(error)) throw error;
+				// One of these paths can break the call. The second list decides then. When it does not show a file too, the
+				// file goes: its bytes are in the cloud, and an edit goes to `safety/`.
+				isUnsure = true;
+				break;
+			}
 			if (answers?.length !== batch.length) {
 				throw failure("files/stat", "invalid_response", "Incomplete answer about paths.");
 			}
@@ -314,9 +357,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				}
 				wait = Math.max(wait, (look.missingSince ?? look.since) + QUIET_MS - now);
 			}
-			if (wait <= 0 || turn === MAX_WAITS) return;
+			if (wait <= 0 || turn === MAX_WAITS || wait > place.waitMs) return;
 			process.stderr.write("Waiting " + Math.ceil(wait / 1000) + "s for files that changed just now.\n");
-			await sleep(wait);
+			await pause(place, wait);
 		}
 	}
 
@@ -346,33 +389,93 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
-	 * Load nothing when the disk is too small for all new files of the plan.
+	 * Choose the next files to load. Load nothing when the disk is too small for all new files of the plan.
+	 *
+	 * A file that is bigger than the free space waits alone. A file that is loaded only to compare is deleted right after,
+	 * so it needs its space only in its own batch.
 	 */
-	function check_space(writes) {
-		if (writes.length === 0) return;
-		let bytes = 0;
-		for (const { id } of writes) bytes += state.cloud.get(id).size;
+	function next_batch(actions) {
 		const { bavail, bsize } = fs.statfsSync(place.tmp);
-		const sizes =
-			writes.length + " files to download, " + bytes + " bytes. Free on the disk: " + bavail * bsize + " bytes.";
-		if (bytes > bavail * bsize) noSpace = problem("disk_full", "The disk is too small. " + sizes);
-		else if (!isSizeShown) process.stderr.write(sizes + "\n");
-		isSizeShown = true;
+		const free = bavail * bsize;
+		const size_of = ({ id }) => state.cloud.get(id).size;
+		for (const action of actions) {
+			if (size_of(action) > free) leave(action, problem("no_space", "This file is too big for the disk."), "no-space");
+		}
+		actions = actions.filter((action) => !is_left(action));
+
+		const writes = actions.filter((action) => action.do === "write");
+		const bytes = writes.reduce((sum, action) => sum + size_of(action), 0);
+		const sizes = writes.length + " files to download, " + bytes + " bytes. Free on the disk: " + free + " bytes.";
+		if (bytes > free) {
+			noLoads = problem("disk_full", "The disk is too small. " + sizes);
+			return [];
+		}
+		if (writes.length > 0 && !isSizeShown) process.stderr.write(sizes + "\n");
+		isSizeShown ||= writes.length > 0;
+
+		let room = free - bytes;
+		const batch = [];
+		for (const action of actions) {
+			if (batch.length === BATCH_SIZE) break;
+			if (action.do === "fetch") {
+				if (size_of(action) > room) continue;
+				room -= size_of(action);
+			}
+			batch.push(action);
+		}
+		return batch;
+	}
+
+	/**
+	 * Ask for the download links of these files. Return a map from the id to the link, or to `{ error }`.
+	 *
+	 * One file can break the answer for all files. So ask again for each half, and then alone for each file of a half that
+	 * fails. When the server itself is down, this must not become many calls: for 20 files it is at most 9 calls then, and
+	 * at most 25 when the server works. The full call has only two tries, because each file in it costs a slot of the
+	 * download limit again, and the halves are one more try.
+	 */
+	async function sign(actions) {
+		const links = new Map();
+		async function ask(some, tries) {
+			const body = { fileNodeIds: some.map((action) => action.id), savedOnly: true };
+			const paths = some.map((action) => action.path);
+			try {
+				const signed = await request("files/download-urls", body, paths, tries);
+				if (!Array.isArray(signed?.items) || !Array.isArray(signed.errors)) {
+					throw failure("files/download-urls", "invalid_response", "Incomplete answer about download links.");
+				}
+				for (const link of [...signed.items, ...signed.errors]) links.set(link?.fileNodeId, link);
+				return true;
+			} catch (error) {
+				if (stops_round(error)) throw error;
+				for (const { id } of some) links.set(id, { error });
+				return false;
+			}
+		}
+		if (await ask(actions, 2)) return links;
+
+		const middle = Math.ceil(actions.length / 2);
+		const halves = actions.length > 1 ? [actions.slice(0, middle), actions.slice(middle)] : [];
+		const broken = [];
+		for (const half of halves) if (!(await ask(half, 1))) broken.push(half);
+		// Nothing works. This plain question stops the round when the server is down. When the server answers, there is a bad
+		// file in each half, and the good ones must not wait for them.
+		if (broken.length === halves.length) await request("auth/verify");
+		for (const half of broken) {
+			if (half.length > 1) for (const action of half) await ask([action], 1);
+		}
+		return links;
 	}
 
 	/**
 	 * Get the bytes for these actions into `tmp/`. An item that fails is left for the next round.
 	 */
 	async function download(actions) {
+		const isFull = actions.length === BATCH_SIZE;
+		let silent = 0;
 		for (let attempt = 1; actions.length > 0; attempt++) {
-			if (attempt > 1) await sleep(250 * 2 ** (attempt - 2));
-			const paths = actions.map((action) => action.path);
-			const body = { fileNodeIds: actions.map((action) => action.id), savedOnly: true };
-			const signed = await request("files/download-urls", body, paths);
-			if (!Array.isArray(signed?.items) || !Array.isArray(signed.errors)) {
-				throw failure("files/download-urls", "invalid_response", "Incomplete answer about download links.");
-			}
-			const links = new Map([...signed.items, ...signed.errors].map((link) => [link?.fileNodeId, link]));
+			if (attempt > 1) await pause(place, 250 * 2 ** (attempt - 2));
+			const links = await sign(actions);
 
 			const queue = [...actions];
 			const again = [];
@@ -380,25 +483,30 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				for (let action = queue.shift(); action; action = queue.shift()) {
 					const link = links.get(action.id);
 					try {
+						if (link?.error) throw link.error;
 						if (link?.errorCode) throw failure("sign", link.errorCode, "No download link: " + link.message);
 						if (!link?.url || !Number.isFinite(link.expiresAt) || typeof link.contentVersion !== "string") {
 							throw failure("sign", "invalid_response", "Incomplete download link.");
 						}
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
-						const saved = await transfer(origin, link, action, { save });
+						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
+						const saved = await transfer(origin, link, action, { save }, idleMs);
 						downloads.set(action.id, { ...saved, version: link.contentVersion });
 						report.bytes += saved.size;
 					} catch (cause) {
+						place.waitMs -= cause.waitedMs ?? 0;
 						const error = cause.stage ? cause : local_failure(cause);
-						if (error.code === "ENOSPC") {
-							noSpace = error;
-							return;
-						}
-						const isOver = ["permission_denied", "not_found", "invalid_response"].includes(error.code);
-						const retry = attempt < MAX_ATTEMPTS && !isOver;
+						const isOver = ["permission_denied", "not_found", "invalid_response", "ENOSPC"].includes(error.code);
+						const retry = attempt < MAX_ATTEMPTS && !isOver && !link?.error && place.waitMs > 0;
 						record(error, action.path, attempt, retry);
-						if (retry) again.push(action);
-						else left.set(action.id, { why: "not-downloaded", path: action.path });
+						if (retry) {
+							again.push(action);
+							continue;
+						}
+						leave(action, error, "not-downloaded");
+						// Nothing came for any file of a full batch. So nothing will come for thousands of others too.
+						if (error.code === "storage_interrupted" || error.status >= 500) silent++;
+						if (isFull && silent === BATCH_SIZE) noLoads = error;
 					}
 				}
 			}
@@ -411,8 +519,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 
 	function drop_download(id) {
 		const saved = downloads.get(id);
-		if (saved) fs.rmSync(saved.file, { force: true });
 		downloads.delete(id);
+		if (saved) drop_file(saved.file);
 	}
 
 	// A local file that sync does not know has no id, and `set-aside` names it only in `from`.
@@ -421,10 +529,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	/**
 	 * This action must wait for the next round.
 	 */
-	const is_left = (action) => left.has(key_of(action)) || (noSpace !== null && needs_bytes(action));
+	const is_left = (action) => left.has(key_of(action)) || (noLoads !== null && needs_bytes(action));
 
 	/**
-	 * Do one action. Return false when the plan is old: something on the disk is not as the plan saw it.
+	 * Do one action. Return false when something on the disk is not as the plan saw it. Then the folder must be read again
+	 * before the next plan.
 	 */
 	async function run(action) {
 		const { base, cloud, looks } = state;
@@ -434,10 +543,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			fetched.set(id, { version, hash });
 			drop_download(id);
 			state.save(after_action(action, { version, hash }, base, cloud));
+			count_action(action);
 			return true;
 		}
 		if (["forget", "settle", "join"].includes(action.do)) {
 			state.save(after_action(action, {}, base, cloud));
+			count_action(action);
 			return true;
 		}
 
@@ -452,8 +563,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		try {
 			done = await do_local_action(place, action, looks, saved);
 		} catch (error) {
-			if (!["changed", "busy"].includes(error.code)) throw error;
 			if (error.savedTo) report.safety.push(error.savedTo);
+			if (!["changed", "busy"].includes(error.code)) {
+				// Nobody knows how far the action came. So its row stays "started", as after a stop, and the next look at the
+				// disk tells the rest.
+				record(local_failure(error), action.path ?? from, 1, false);
+				leave(action, error);
+				return false;
+			}
 			// The action did nothing, so it must not look started. Some programs put the old time back after an edit, and
 			// then a scan does not see it. So let the next scan read this file again.
 			const seen = looks.get(from ?? action.path);
@@ -463,9 +580,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			const key = key_of(action);
 			const count = (changedCounts.get(key) ?? 0) + 1;
 			changedCounts.set(key, count);
-			if (error.code === "busy" || count === MAX_CHANGED) {
-				left.set(key, { why: error.code, path: action.path ?? from });
-			}
+			if (error.code === "busy" || count === MAX_CHANGED) leave(action, error);
 			return false;
 		} finally {
 			drop_download(id);
@@ -476,27 +591,32 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// A rename can turn a file into one that agents follow, also a file inside a renamed folder.
 		const named = done.changes.filter(({ row }) => row?.kind === "file" && ["write", "rename"].includes(action.do));
 		for (const { id: file } of named) if (AGENT_FILE.test(file)) report.agentFiles.push(file);
+		count_action(action);
 		return !done.hasCopy;
 	}
 
+	function count_action(action) {
+		report.actions[action.do] = (report.actions[action.do] ?? 0) + 1;
+		if (Date.now() - lastProgress < 1000) return;
+		lastProgress = Date.now();
+		process.stderr.write((report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
+	}
+
 	/**
-	 * Do the actions of one plan. Return false when the folder must be read again before the next plan.
+	 * Do the actions of one plan. When one of them fails, the others still run: each action looks at the disk again before
+	 * it changes something. Return false when the folder must be read again before the next plan.
 	 */
 	async function run_all(actions) {
+		let isRight = true;
 		for (const [index, action] of actions.entries()) {
 			if (needs_bytes(action) && !is_left(action)) {
-				const rest = actions.slice(index).filter((each) => needs_bytes(each) && !is_left(each));
-				check_space(rest.filter((each) => each.do === "write"));
-				if (!noSpace) await download(rest.slice(0, BATCH_SIZE));
+				await download(next_batch(actions.slice(index).filter((each) => needs_bytes(each) && !is_left(each))));
 			}
-			if (is_left(action)) continue;
-			if (!(await run(action))) return false;
-			report.actions[action.do] = (report.actions[action.do] ?? 0) + 1;
-			if (Date.now() - lastProgress < 1000) continue;
-			lastProgress = Date.now();
-			process.stderr.write((report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
+			// Its download failed, or it was too big for this batch and comes in the next plan.
+			if (needs_bytes(action)) continue;
+			if (!(await run(action))) isRight = false;
 		}
-		return true;
+		return isRight;
 	}
 
 	/**
@@ -515,14 +635,23 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
 				fetched,
+				is_left,
 				conflict_name: (name, kind) => make_conflict_name(name, kind, settings.device, new Date()),
 				park_name: (id) => ".bonobo-parked-" + createHash("sha256").update(id).digest("hex").slice(0, 16),
 			});
-			const actions = plan.actions.filter((action) => !is_left(action));
-			if (actions.length === 0 && noSpace) throw noSpace;
-			if (actions.length === 0) return { ...plan, ...tree };
-			if (!(await run_all(actions))) await read_local();
+			if (plan.actions.length === 0) return { ...plan, ...tree };
+			if (!(await run_all(plan.actions))) await read_local();
 		}
+	}
+
+	/**
+	 * Name each item that is not as in the cloud, with its reason.
+	 */
+	function add_notes(notes) {
+		for (const { why, id, path: where, code } of [...notes, ...left.values()]) {
+			report.notes.push({ why, path: where ?? cloud_path(id), ...(code ? { code } : {}) });
+		}
+		left.clear();
 	}
 
 	try {
@@ -542,13 +671,17 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		await read_local();
 		const { notes, local } = await run_plans();
 
-		const waiting = local.filter((entry) => entry.busy).map(({ path }) => ({ why: "busy", path }));
-		for (const note of [...notes, ...unsure, ...waiting, ...left.values()]) {
-			report.notes.push({ why: note.why, path: note.path ?? cloud_path(note.id) });
-		}
+		const waiting = local
+			.filter((entry) => entry.busy)
+			.map((entry) => ({ why: entry.problem === "cannot-read" ? "cannot-read" : "busy", path: entry.path }));
+		// These were missing at the last look, and the round had no time left for a second one.
+		const missing = [...state.looks].filter(([, look]) => look.missingSince !== undefined);
+		add_notes([...notes, ...unsure, ...waiting, ...missing.map(([file]) => ({ why: "changed", path: file }))]);
+		if (noLoads) throw noLoads;
 		report.status = report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
 		return { report, exitCode: report.status === "complete" ? 0 : 1 };
 	} catch (cause) {
+		add_notes([]);
 		const isFull = cause.code === "ENOSPC";
 		const known = isFull ? problem("disk_full", "The disk is full. Make space and sync again.") : cause;
 		const error = known.stage ? known : local_failure(known);
@@ -559,7 +692,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		return { report, exitCode: error.code === "network_error" ? 3 : 1 };
 	} finally {
 		for (const id of downloads.keys()) drop_download(id);
-		state?.close();
+		try {
+			state?.close();
+		} catch {
+			// Each save is on the disk already. The lock must become free in every case.
+		}
 		await close?.();
 	}
 }

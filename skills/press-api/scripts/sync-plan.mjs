@@ -56,8 +56,8 @@
 //     copy), "remove", "remove-folder", "to-safety", "fetch" (download only to compare).
 //   - in the cloud: "save", "send-new", "send-folder", "move", "trash".
 // - `notes`: { why, id, path }, what stays different. `why` is "changed-here", "read-only", "refused", "pending",
-//   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", or the reason in `hidden`,
-//   `badName` or `problem`.
+//   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", "waiting" (for the place
+//   of an item that the caller leaves alone), or the reason in `hidden`, `badName` or `problem`.
 // - `asks`: { ask, files }. "mass-delete", "first-send" and "many-sends" wait until the user accepts them.
 
 const MASS_DELETE_FILES = 200;
@@ -117,6 +117,8 @@ export function action_key(action) {
  * - `fetched`: cloud bytes that were downloaded only to compare them. `refused`: keys of refused actions.
  * - `denied`: ids of items that the caller may not write. `unsure`: paths to leave alone.
  * - `skippedFileIds`: file ids of the local entries with a skipped name. They are not in `local`.
+ * - `is_left`: true for an action that already failed in this round. The plan must work without it. Actions that only
+ *   change a row are never left.
  */
 export function plan_sync(input) {
 	const { base, cloud, local, twoWay, conflict_name, park_name } = input;
@@ -125,6 +127,7 @@ export function plan_sync(input) {
 	const denied = input.denied ?? new Set();
 	const confirmed = new Set(input.confirmed ?? []);
 	const lastDay = input.lastDay ?? { deletes: 0, sends: 0 };
+	const is_left = input.is_left ?? (() => false);
 	const fold = input.caseSensitive ? (text) => text : (text) => text.toLowerCase();
 	const unsure = new Set((input.unsure ?? []).map(fold));
 
@@ -320,7 +323,10 @@ export function plan_sync(input) {
 	// The ones that stay on hold until the user changes the skipped names.
 	const leftAlone = new Set();
 	for (const [id, entry] of at) {
-		if (entry_held(entry) || (expected.has(id) && is_unsure(expected.get(id)))) held.add(id);
+		// It was found again at another place, but a link has its old one. In two-way that could be sent as a move. In
+		// one-way nothing is sent, and a file whose access is lost must not stay because of the link.
+		const isOldPlaceUnsure = twoWay && expected.has(id) && is_unsure(expected.get(id));
+		if (entry_held(entry) || isOldPlaceUnsure) held.add(id);
 	}
 	for (const row of base.values()) {
 		if (!row.skipped) continue;
@@ -821,6 +827,8 @@ export function plan_sync(input) {
 	const wantedBy = new Map();
 	// Items that want a path or a folder that is on hold.
 	const stuck = new Set();
+	// Items that want to go into a folder that is not here.
+	const homeless = new Set();
 
 	// Items that sync knows.
 
@@ -920,6 +928,7 @@ export function plan_sync(input) {
 			}
 			if (spot.waitsFor !== undefined) wantedBy.set(spot.waitsFor, id);
 			else if (possible) stuck.add(id);
+			else homeless.add(id);
 			if (row.localPlace?.parked || spot.skipped) notes.push({ why: "name-taken", id, path });
 		}
 
@@ -1124,10 +1133,15 @@ export function plan_sync(input) {
 	if (!isMany) cloudActions.push(...saves);
 	if (!isMany && !isFirst) cloudActions.push(...newItems);
 
+	// Take out the actions that already failed in this round, before the rest is put in order. A folder that cannot get
+	// its new name keeps its old path, so the paths below it are right. And files that change their names with each
+	// other must not wait for a file that has nothing to do with them.
+	const going = diskActions.filter((action) => !is_left(action));
+
 	// A rename frees its old path for the next file. Plan the whole chain now, so that 500 photos with new numbers
 	// do not need 500 plans. The list grows while this loop runs. When a folder moves, `without_old_paths` can leave
 	// out one rename of a chain, and the next one would find its path taken. The next plan has the chain then.
-	const chained = diskActions.some(moves_folder) ? [] : diskActions;
+	const chained = going.some(moves_folder) ? [] : going;
 	for (const action of chained) {
 		if (action.do !== "rename" || action.kind !== "file") continue;
 		const id = wantedBy.get(action.id);
@@ -1137,8 +1151,12 @@ export function plan_sync(input) {
 		// A file with new bytes has another action in this plan.
 		if (entry.hash !== base.get(id).localHash || item.version !== base.get(id).version) continue;
 		const to = join_path(parent_of(action.from), item.name);
-		diskActions.push({ do: "rename", id, from: entry.path, to, ...must_find(entry), folderFileId: folder_file_id(to) });
+		const next = { do: "rename", id, from: entry.path, to, ...must_find(entry), folderFileId: folder_file_id(to) };
+		// This one keeps its path, so the chain ends here.
+		if (!is_left(next)) going.push(next);
 	}
+
+	const has_failed = (id) => is_left({ do: "park", id });
 
 	// True when the item waits for something on hold: at its wanted path, or for a folder that it goes into and that is
 	// not here yet. When it is parked then, it keeps the parked name.
@@ -1146,12 +1164,19 @@ export function plan_sync(input) {
 	function is_stuck(id) {
 		const seen = new Set();
 		for (let each = id; each != null && !seen.has(each);) {
-			if (held.has(each) || stuck.has(each)) return true;
+			if (held.has(each) || stuck.has(each) || has_failed(each)) return true;
 			seen.add(each);
 			const parentId = cloud.get(each)?.parentId;
 			each = waitsFor.get(each) ?? (at.has(parentId) ? null : parentId);
 		}
 		return false;
+	}
+
+	// Name each item that waits for a stuck one. Otherwise nobody could see why it does not change. The caller names the
+	// ones that failed.
+	const noted = new Set(notes.map((note) => note.id));
+	for (const id of new Set([...wantedBy.values(), ...stuck, ...homeless])) {
+		if (!noted.has(id) && !has_failed(id) && is_stuck(id)) notes.push({ why: "waiting", id, path: at.get(id)?.path });
 	}
 
 	// Sync can stop after it saved the parked name and before it gave it. Or the user moved the parked item.
@@ -1161,7 +1186,7 @@ export function plan_sync(input) {
 
 	// Items that want each other's paths in a circle: give one of them a free name for a moment. Do it
 	// only when nothing else can run, because any other action can open the circle.
-	if (rowActions.length + diskActions.length + cloudActions.length === 0) {
+	if (rowActions.length + going.length + cloudActions.length === 0) {
 		const parked = new Set();
 		for (const [there, wants] of wantedBy) {
 			// An item can want the path of the folder that it is in. Then this item goes out first.
@@ -1174,15 +1199,17 @@ export function plan_sync(input) {
 			// Park only an item that goes to another place itself. An "unclear" item waits for the next answer.
 			if (!isGone && (!["ready", "pending"].includes(standing(id)) || place_wish(id).go !== "rename")) continue;
 			if (!isGone && is_stuck(id)) continue;
+			const action = { do: "park", id, from: entry.path, to: park_name(id), ...must_find(entry) };
+			if (is_left(action)) continue;
 			parked.add(id);
-			diskActions.push({ do: "park", id, from: entry.path, to: park_name(id), ...must_find(entry) });
+			going.push(action);
 		}
 	}
 
 	// Do not change a row that this plan deletes.
 	const forgotten = new Set(rowActions.filter((action) => action.do === "forget").map((action) => action.id));
 	const kept = rowActions.filter((action) => action.do !== "settle" || !forgotten.has(action.id));
-	return { actions: [...kept, ...without_old_paths(diskActions, cloudActions)], notes, asks };
+	return { actions: [...kept, ...without_old_paths(going, cloudActions)], notes, asks };
 }
 
 function moves_folder(action) {
