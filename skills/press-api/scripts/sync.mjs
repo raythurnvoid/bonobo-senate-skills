@@ -163,7 +163,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		if (!stat(destination)) throw problem("folder_lost", "The synced folder is missing: " + destination + "." + help);
 		directory(destination);
 		place = await open_place(destination, destination + STATE_END, settings.device);
-		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped);
+		// Do not count a file that was on its way in the last round. If that round was killed, the only file can be in `tmp/`,
+		// and then sync made the folder empty, not the user.
+		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped && !row.leaving);
 		if (hasFiles && fs.readdirSync(destination).length === 0) {
 			throw problem("folder_lost", "The synced folder is empty: " + destination + "." + help);
 		}
