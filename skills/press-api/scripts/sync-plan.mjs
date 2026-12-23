@@ -26,7 +26,8 @@
 //   - `leaving`: an action of sync on this item has started, and its result is not saved. What changed on the
 //     disk is then our own work.
 //   - `writing`: { version, hash, fileId } of the cloud bytes that sync was about to put on the disk. If sync
-//     stops after that, the file must not look like a new file of the user.
+//     stops after that, the file must not look like a new file of the user. It also has an `id` when these are the bytes
+//     of another item: the new file that takes the place of this one.
 //   - `sending`: hash of the bytes that sync was about to save in the cloud.
 //   - `skipped`: the user skips this name now, or the name of a folder that it is in, in the cloud or here. Leave the
 //     item alone on both sides.
@@ -54,10 +55,13 @@
 //   - only rows change: "forget", "settle", "join" (a new cloud item and a local entry are the same).
 //   - on the disk: "make-folder", "write", "rename", "park" (a free name for a moment), "set-aside" (a conflict
 //     copy), "remove", "remove-folder", "to-safety", "fetch" (download only to compare).
+//   - a question: "check-trash" (is this item in the Trash? Put the answer in `inTrash` and plan again). Only files
+//     that must leave go before it.
 //   - in the cloud: "save", "send-new", "send-folder", "move", "trash".
 // - `notes`: { why, id, path }, what stays different. `why` is "changed-here", "read-only", "refused", "pending",
 //   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", "waiting" (for the place
-//   of an item that the caller leaves alone), or the reason in `hidden`, `badName` or `problem`.
+//   of an item that the caller leaves alone), "not-downloaded" (the old file is still at the path of this new one), or the
+//   reason in `hidden`, `badName` or `problem`.
 // - `asks`: { ask, files }. "mass-delete", "first-send" and "many-sends" wait until the user accepts them.
 
 const MASS_DELETE_FILES = 200;
@@ -115,6 +119,8 @@ export function action_key(action) {
  * - `firstSend`: the first two-way sync into a folder that already holds files.
  * - `lastDay`: { deletes, sends }, files of the last 24 hours. `confirmed`: asks that the user accepted.
  * - `fetched`: cloud bytes that were downloaded only to compare them. `refused`: keys of refused actions.
+ * - `inTrash`: the answers for "check-trash", by id. True only when the server said that the item is in the Trash or
+ *   deleted for ever.
  * - `denied`: ids of items that the caller may not write. `unsure`: paths to leave alone.
  * - `skippedFileIds`: file ids of the local entries with a skipped name. They are not in `local`.
  * - `is_left`: true for an action that already failed in this round. The plan must work without it. Actions that only
@@ -124,6 +130,7 @@ export function plan_sync(input) {
 	const { base, cloud, local, twoWay, conflict_name, park_name } = input;
 	const fetched = input.fetched ?? new Map();
 	const refused = input.refused ?? new Map();
+	const inTrash = input.inTrash ?? new Map();
 	const denied = input.denied ?? new Set();
 	const confirmed = new Set(input.confirmed ?? []);
 	const lastDay = input.lastDay ?? { deletes: 0, sends: 0 };
@@ -799,6 +806,18 @@ export function plan_sync(input) {
 		return { kind: entry.kind, expect: entry.hash, fileId: entry.fileId };
 	}
 
+	// The id of the new cloud file that takes the place of this one, which is gone in the cloud. Undefined when there is
+	// none that this disk can have.
+	function new_file_for(id) {
+		const { path } = at.get(id);
+		const next = cloud_id_at(path);
+		// The user can move a file over another one in the app. Its bytes are here already, so it only gets a new name.
+		if (next === undefined || at.has(next) || held.has(next)) return undefined;
+		const { kind, name } = cloud.get(next);
+		const isFile = kind === "file" && name === name_of(path);
+		return isFile && ["ready", "pending"].includes(standing(next)) ? next : undefined;
+	}
+
 	const newNames = new Set();
 	function set_aside(entry, id, forget) {
 		// An edited file in the Trash can leave a parked name and also be in the way of another item.
@@ -829,6 +848,8 @@ export function plan_sync(input) {
 	const stuck = new Set();
 	// Items that want to go into a folder that is not here.
 	const homeless = new Set();
+	// New files that wait for an answer about the old file at their path, or that take its place.
+	const replacing = new Set();
 
 	// Items that sync knows.
 
@@ -852,7 +873,16 @@ export function plan_sync(input) {
 		}
 		if (entry && lostPaths.has(entry.path)) continue;
 
-		if (state === "trash" || state === "away") {
+		const isGone = state === "trash" || state === "away";
+		// Sync stopped right after it put a new file over this one, and now there is a third one, or this one is back. The
+		// caller may have lost access to the new file, so its bytes must go.
+		const isOther = entry && row.writing?.id && entry.hash === row.writing.hash && entry.hash !== row.localHash;
+		if (isOther && !(isGone && new_file_for(id) === row.writing.id)) {
+			diskActions.push({ do: "remove", id, path: entry.path, ...must_find(entry) });
+			continue;
+		}
+
+		if (isGone) {
 			if (!entry) {
 				rowActions.push({ do: "forget", id });
 			} else if (entry.kind === "folder") {
@@ -863,15 +893,24 @@ export function plan_sync(input) {
 				else if (wish === "send") rowActions.push({ do: "forget", id });
 				else if (wish === "kept") notes.push({ why: "folder-kept", id, path: entry.path });
 			} else if (!is_changed(id)) {
-				// "Replace" in the app puts the old file in the Trash and uploads a new one to its path. Keep
-				// the old bytes until the new ones are ready. Only the word "Trash" allows this: without it
-				// the caller may have lost access.
-				const next = cloud_id_at(entry.path);
-				if (state === "trash" && next !== undefined && standing(next) === "pending") {
-					notes.push({ why: "pending", id: next, path: entry.path });
-				} else {
-					diskActions.push({ do: "remove", id, path: entry.path, ...must_find(entry) });
+				// "Replace" in the app puts the old file in the Trash and uploads a new one to its path. Keep the old file until
+				// the new one is loaded. Only the word "Trash" allows this: without it the caller may have lost access.
+				const next = new_file_for(id);
+				const isTrash = state === "trash" || inTrash.get(id);
+				const { path } = entry;
+				if (next === undefined || isTrash === false) {
+					diskActions.push({ do: "remove", id, path, ...must_find(entry) });
+					continue;
 				}
+				replacing.add(next);
+				const { version } = cloud.get(next);
+				const { hash: expect, fileId } = entry;
+				const folderFileId = folder_file_id(path);
+				const write = { do: "write", id: next, path, version, expect, fileId, folderFileId, instead: id };
+				if (isTrash === undefined) diskActions.push({ do: "check-trash", id, path });
+				else if (standing(next) === "pending") notes.push({ why: "pending", id: next, path });
+				else if (is_left(write)) notes.push({ why: "not-downloaded", id: next, path });
+				else diskActions.push(write);
 			} else if (state === "away") {
 				diskActions.push({ do: "to-safety", id, path: entry.path, ...must_find(entry) });
 			} else if (row.localPlace?.parked) {
@@ -1010,7 +1049,7 @@ export function plan_sync(input) {
 			if (!item.hidden && !(same_place(old, item) && old.version === item.version)) notes.push({ why: "skipped", id });
 			else if (here !== undefined && here !== expected.get(id)) notes.push({ why: "skipped", id, path: here });
 		}
-		if (at.has(id) || held.has(id)) continue;
+		if (at.has(id) || held.has(id) || replacing.has(id)) continue;
 		const state = standing(id);
 		if (state !== "ready") {
 			if (clashing.has(id)) notes.push({ why: "name-clash", id });
@@ -1136,7 +1175,10 @@ export function plan_sync(input) {
 	// Take out the actions that already failed in this round, before the rest is put in order. A folder that cannot get
 	// its new name keeps its old path, so the paths below it are right. And files that change their names with each
 	// other must not wait for a file that has nothing to do with them.
-	const going = diskActions.filter((action) => !is_left(action));
+	let going = diskActions.filter((action) => !is_left(action));
+	// Ask before anything else: a file whose access is lost must not wait for the downloads.
+	const hasQuestion = going.some((action) => action.do === "check-trash");
+	if (hasQuestion) going = going.filter((action) => leaves(action) || action.do === "check-trash");
 
 	// A rename frees its old path for the next file. Plan the whole chain now, so that 500 photos with new numbers
 	// do not need 500 plans. The list grows while this loop runs. When a folder moves, `without_old_paths` can leave
@@ -1212,6 +1254,10 @@ export function plan_sync(input) {
 	return { actions: [...kept, ...without_old_paths(going, cloudActions)], notes, asks };
 }
 
+function leaves(action) {
+	return ["remove", "remove-folder", "to-safety"].includes(action.do);
+}
+
 function moves_folder(action) {
 	return action.kind === "folder" && ["rename", "park", "set-aside", "to-safety"].includes(action.do);
 }
@@ -1222,7 +1268,6 @@ function moves_folder(action) {
  */
 function without_old_paths(diskActions, cloudActions) {
 	// Files that must leave go before downloads, so that a full disk or a slow download cannot keep them here.
-	const leaves = (action) => ["remove", "remove-folder", "to-safety"].includes(action.do);
 	diskActions = [...diskActions.filter(leaves), ...diskActions.filter((action) => !leaves(action))];
 	const stays = (action) => !moves_folder(action);
 	const ordered = [...diskActions.filter(moves_folder), ...diskActions.filter(stays), ...cloudActions];
@@ -1261,6 +1306,13 @@ const placed = { here: true, leaving: false, localPlace: null, writing: null, se
  * { version, hash, fileId } of the downloaded file.
  */
 export function before_action(action, base, cloud, bytes) {
+	if (action.do === "write" && action.instead !== undefined) {
+		// Keep the row of the old file until the new one is there. After a stop, the next plan must know both.
+		const old = base.get(action.instead);
+		// Save what is on the disk now. After an earlier stop, the row does not know these bytes.
+		const here = { localHash: action.expect, fileId: action.fileId ?? old.fileId };
+		return [{ in: "base", id: old.id, row: { ...old, ...here, leaving: true, writing: { ...bytes, id: action.id } } }];
+	}
 	const row = action.id === undefined ? undefined : base.get(action.id);
 	if (action.do === "make-folder" || (action.do === "write" && action.expect === null)) {
 		const { id, kind, parentId, name } = cloud.get(action.id);
@@ -1329,11 +1381,12 @@ export function after_action(action, done, base, cloud) {
 			// The server can answer with newer bytes than the plan asked for. Save the version of these bytes.
 			const bytes = { version: done.version, cloudHash: done.hash, localHash: done.hash, fileId: done.fileId };
 			const { kind, parentId, name } = item;
-			const written =
-				action.expect === null
-					? { id, kind, parentId, name, ...bytes, ...placed }
-					: { ...row, ...bytes, leaving: false, writing: null, sending: null };
-			return [base_row(written), cloud_row({ ...item, version: done.version })];
+			const isNew = action.expect === null || action.instead !== undefined;
+			const written = isNew
+				? { id, kind, parentId, name, ...bytes, ...placed }
+				: { ...row, ...bytes, leaving: false, writing: null, sending: null };
+			const old = action.instead === undefined ? [] : [forget(action.instead)];
+			return [...old, base_row(written), cloud_row({ ...item, version: done.version })];
 		}
 		case "fetch":
 			// The caller keeps the hash in `fetched`. Newer bytes than the plan asked for are the new cloud version.

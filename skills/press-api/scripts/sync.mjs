@@ -124,6 +124,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	let skippedFileIds = new Set();
 	let lastProgress = 0;
 	const fetched = new Map();
+	// The answers of this round to the question if a gone file is in the Trash, by item id.
+	const inTrash = new Map();
 	// Complete downloads in `tmp/`, by item id.
 	const downloads = new Map();
 	// Items and paths that this round leaves alone, with the note for the report.
@@ -469,6 +471,18 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
+	 * Ask if these files are in the Trash. Another file is at their path now, so the user replaced them, or the caller lost
+	 * the access to them. For a file in the Trash the server says `not_found`. Every other answer, also none, means that
+	 * the file must go now.
+	 *
+	 * This asks for links, because no other route tells the two apart by the id of a file.
+	 */
+	async function check_trash(actions) {
+		const links = await sign(actions);
+		for (const { id } of actions) inTrash.set(id, links.get(id)?.errorCode === "not_found");
+	}
+
+	/**
 	 * Get the bytes for these actions into `tmp/`. An item that fails is left for the next round.
 	 */
 	async function download(actions) {
@@ -614,6 +628,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function run_all(actions) {
 		let isRight = true;
 		for (const [index, action] of actions.entries()) {
+			if (action.do === "check-trash") {
+				// Plan again after each call, so that a file that must go does not wait for all questions.
+				await check_trash(actions.slice(index, index + BATCH_SIZE));
+				return isRight;
+			}
 			if (needs_bytes(action) && !is_left(action)) {
 				await download(next_batch(actions.slice(index).filter((each) => needs_bytes(each) && !is_left(each))));
 			}
@@ -640,6 +659,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
 				fetched,
+				inTrash,
 				is_left,
 				conflict_name: (name, kind) => make_conflict_name(name, kind, settings.device, new Date()),
 				park_name: (id) => ".bonobo-parked-" + createHash("sha256").update(id).digest("hex").slice(0, 16),
@@ -653,6 +673,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * Name each item that is not as in the cloud, with its reason.
 	 */
 	function add_notes(notes) {
+		// The note of a download that failed has the reason. The plan only knows that the new file is not here.
+		notes = notes.filter(({ why, id }) => why !== "not-downloaded" || !left.has(id));
 		for (const { why, id, path: where, code } of [...notes, ...left.values()]) {
 			report.notes.push({ why, path: where ?? cloud_path(id), ...(code ? { code } : {}) });
 		}
