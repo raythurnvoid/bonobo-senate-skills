@@ -14,7 +14,6 @@ import { BATCH_SIZE, failure, local_failure, MAX_ATTEMPTS, open_source, transfer
 import {
 	do_local_action,
 	drop_file,
-	finish_move,
 	hidden_reason,
 	is_skipped_name,
 	local_tree,
@@ -129,6 +128,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	const downloads = new Map();
 	// Items and paths that this round leaves alone, with the note for the report.
 	const left = new Map();
+	// The notes for files that are stuck in `tmp/`.
+	let leftovers = [];
 	const changedCounts = new Map();
 	// The problem when no file can be loaded: the disk has no space, or nothing comes from the server. Then nothing more
 	// is loaded in this round, but all other actions still run: a file whose access is lost must go.
@@ -205,17 +206,15 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
-	 * Clean up after a round that was stopped in the middle.
+	 * Clean up what a stopped round left in `tmp/`, or what a program held open there in this round.
+	 *
+	 * Call it after a look at the folder. A file in `tmp/` can be a second name of a file in the folder, and only the looks
+	 * tell that.
 	 */
 	async function recover() {
 		const { saved, stuck } = await recover_tmp(place, state.looks);
 		report.safety.push(...saved);
-		const move = state.about.get("move");
-		if (move) {
-			await finish_move(place, move).catch((error) => stuck.push({ path: move.from, error }));
-			state.save([{ in: "about", id: "move", row: null }]);
-		}
-		for (const { path: name, error } of stuck) report.notes.push(note_of(error, name));
+		leftovers = stuck.map(({ path: name, error }) => note_of(error, name));
 	}
 
 	function cloud_item(item) {
@@ -473,6 +472,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function download(actions) {
 		const isFull = actions.length === BATCH_SIZE;
 		let silent = 0;
+		let countedUntil = 0;
 		for (let attempt = 1; actions.length > 0; attempt++) {
 			if (attempt > 1) await pause(place, 250 * 2 ** (attempt - 2));
 			const links = await sign(actions);
@@ -494,7 +494,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						downloads.set(action.id, { ...saved, version: link.contentVersion });
 						report.bytes += saved.size;
 					} catch (cause) {
-						place.waitMs -= cause.waitedMs ?? 0;
+						// Four downloads can wait at the same time. Count this time once.
+						if (cause.waitedMs) {
+							const now = Date.now();
+							place.waitMs -= Math.min(cause.waitedMs, now - countedUntil);
+							countedUntil = now;
+						}
 						const error = cause.stage ? cause : local_failure(cause);
 						const isOver = ["permission_denied", "not_found", "invalid_response", "ENOSPC"].includes(error.code);
 						const retry = attempt < MAX_ATTEMPTS && !isOver && !link?.error && place.waitMs > 0;
@@ -555,13 +560,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const saved = downloads.get(id);
 		const before = before_action(action, base, cloud, saved);
 		const undo = before.map((change) => ({ ...change, row: base.get(change.id) ?? null }));
-		// A file moves in two steps: its new name, then the end of the old one. A stop between them leaves both.
-		const { from, to } = action;
-		const moved = { in: "about", id: "move", row: null };
-		state.save([...before, action.kind === "file" && to !== undefined ? { ...moved, row: { from, to } } : moved]);
+		const { from } = action;
+		state.save(before);
 		let done;
 		try {
-			done = await do_local_action(place, action, looks, saved);
+			done = await do_local_action(place, action, looks, saved, base.get(id)?.localHash);
 		} catch (error) {
 			if (error.savedTo) report.safety.push(error.savedTo);
 			if (!["changed", "busy"].includes(error.code)) {
@@ -576,7 +579,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			const seen = looks.get(from ?? action.path);
 			const isOld = error.code === "changed" && seen?.hash;
 			const reread = isOld ? [{ in: "looks", id: from ?? action.path, row: { ...seen, hash: null } }] : [];
-			state.save([...undo, moved, ...reread]);
+			state.save([...undo, ...reread]);
 			const key = key_of(action);
 			const count = (changedCounts.get(key) ?? 0) + 1;
 			changedCounts.set(key, count);
@@ -586,13 +589,13 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			drop_download(id);
 		}
 		const rows = after_action(action, { ...saved, fileId: done.fileId }, base, cloud);
-		state.save([...rows, ...done.changes, moved]);
+		state.save([...rows, ...done.changes]);
 		if (done.savedTo) report.safety.push(done.savedTo);
 		// A rename can turn a file into one that agents follow, also a file inside a renamed folder.
 		const named = done.changes.filter(({ row }) => row?.kind === "file" && ["write", "rename"].includes(action.do));
 		for (const { id: file } of named) if (AGENT_FILE.test(file)) report.agentFiles.push(file);
 		count_action(action);
-		return !done.hasCopy;
+		return !done.hasNew;
 	}
 
 	function count_action(action) {
@@ -651,7 +654,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		for (const { why, id, path: where, code } of [...notes, ...left.values()]) {
 			report.notes.push({ why, path: where ?? cloud_path(id), ...(code ? { code } : {}) });
 		}
+		// One file can have many of them, and it can have the same note already.
+		for (const note of leftovers) {
+			if (!report.notes.some((each) => each.why === note.why && each.path === note.path)) report.notes.push(note);
+		}
 		left.clear();
+		leftovers = [];
 	}
 
 	try {
@@ -665,11 +673,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state = await open_state(path.join(destination + STATE_END, "state.sqlite"));
 		await open_round();
 		process.stderr.write(JSON.stringify(report.workspace) + "  " + source + " -> " + destination + "\n");
-		await recover();
 		await read_cloud();
 		mark_skipped();
 		await read_local();
+		await recover();
 		const { notes, local } = await run_plans();
+		await recover();
 
 		const waiting = local
 			.filter((entry) => entry.busy)

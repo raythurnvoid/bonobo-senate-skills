@@ -1230,6 +1230,9 @@ function without_old_paths(diskActions, cloudActions) {
 	if (!ordered.some(moves_folder)) return ordered;
 
 	return ordered.filter((action) => {
+		// A file that must leave can be below this folder, and it must not wait for the downloads. When the folder is stuck,
+		// the next plan leaves it alone and has the downloads.
+		if (action.do === "write" || action.do === "fetch") return false;
 		const paths = [action.path, action.from, action.to].filter((path) => path !== undefined);
 		for (const path of paths) {
 			for (let current = path; current !== ""; current = parent_of(current)) {
