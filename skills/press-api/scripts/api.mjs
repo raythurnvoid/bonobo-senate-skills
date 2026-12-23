@@ -43,7 +43,8 @@ Files:
                                   Make the local folder equal to the workspace folder, once. Run it again for new
                                   changes. Nothing is sent. It never overwrites a local edit: that file gets a
                                   conflict name with --device in it, or goes to <dir>.bonobo-sync/safety.
-                                  --exclude skips a name, for example *.log. Both options are remembered.
+                                  --exclude skips a name, for example *.log. Both options are remembered. New
+                                  --exclude names replace the old ones, and --exclude "" clears them.
   write <path> --from <file | -> [--if-revision <revision>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>...                 Create folders and the folders above them, like mkdir -p. All or nothing.
@@ -1049,6 +1050,9 @@ async function command_sync(args) {
 	});
 	if (positionals.length !== 1 || !values.to) {
 		throw new UsageError("Use sync <folder> --to <directory> [--exclude <name>]... [--device <name>].");
+	}
+	if (values.exclude?.some((name) => /[\\/]/u.test(name))) {
+		throw new UsageError("--exclude takes the name of a file or folder, not a path. Example: --exclude videos");
 	}
 	const source = source_folder(positionals);
 	const credentials = load_credentials();

@@ -30,7 +30,7 @@ const STATE_END = ".bonobo-sync";
 // The server answers at most 100 paths per files/stat call.
 const STAT_BATCH_SIZE = 100;
 const TRANSFERS = 4;
-// How often one round waits for files that somebody is writing.
+// How often one look at the folder waits for files that somebody is writing. A round can look more than one time.
 const MAX_WAITS = 3;
 // How often an action may find another disk than the plan saw. After that, the next round tries again.
 const MAX_CHANGED = 3;
@@ -41,8 +41,9 @@ const WAITING = ["pending", "busy", "changed", "cannot-read", "not-downloaded"];
 // Agents on this computer follow these files, and other people can write them.
 const AGENT_FILE = /(?:^|\/)(?:agents\.md|\.agents\/.+|[^/]+\.(?:sh|ps1|bat|cmd|[cm]?js|ts|py))$/iu;
 
-function same_text(a, b) {
-	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+function is_state_folder(folder) {
+	const end = path.extname(folder);
+	return (process.platform === "win32" ? end.toLowerCase() : end) === STATE_END;
 }
 
 /**
@@ -50,24 +51,30 @@ function same_text(a, b) {
  * other's changes for ever.
  */
 function check_destination(destination) {
-	destination = path.resolve(destination);
-	const { root } = path.parse(destination);
-	if (root === destination) throw problem("unsafe_path", "Choose a destination below the filesystem root.");
-	directory(path.dirname(destination), true);
-	if (stat(destination)) {
-		directory(destination);
-		destination = fs.realpathSync.native(destination);
-	} else {
-		destination = path.join(fs.realpathSync.native(path.dirname(destination)), path.basename(destination));
+	// Make no folder before the place is checked. So start at the nearest folder that is there.
+	let existing = path.resolve(destination);
+	const names = [];
+	while (!stat(existing)) {
+		const parent = path.dirname(existing);
+		if (parent === existing) throw problem("unsafe_path", "There is no disk at " + existing);
+		names.unshift(path.basename(existing));
+		existing = parent;
 	}
-	for (let folder = destination; folder !== root; folder = path.dirname(folder)) {
-		if (same_text(path.extname(folder), STATE_END)) {
+	directory(existing);
+	destination = path.join(fs.realpathSync.native(existing), ...names);
+	if (path.dirname(destination) === destination) {
+		throw problem("unsafe_path", "Choose a destination below the filesystem root.");
+	}
+	// The real path can start with another root than the given one: a network drive Z: is a \\server\share.
+	for (let folder = destination; folder !== path.dirname(folder); folder = path.dirname(folder)) {
+		if (is_state_folder(folder)) {
 			throw problem("unsafe_path", "Choose a destination outside the state folder of a sync: " + folder);
 		}
 		if (folder !== destination && stat(folder + STATE_END)) {
 			throw problem("unsafe_path", "Choose a destination outside another synced folder: " + folder);
 		}
 	}
+	directory(path.dirname(destination), true);
 	return destination;
 }
 
@@ -83,7 +90,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		safety: [],
 		notes: [],
 	};
-	const { request, root_id, identify } = open_source({ origin, source, destination, post, record, report });
+	const { request, root_id, identify } = open_source({ origin, source, post, record, report });
 	let close;
 	let state;
 	let place;
@@ -106,12 +113,15 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		error.recorded = true;
 	}
 
-	// #region both folders are the right ones
 	/**
 	 * A missing, empty or other folder must not look like a folder in which the user deleted everything.
 	 */
 	function check_folder(saved) {
-		const help = " Put the folder back, or delete " + destination + STATE_END + " to start a new sync.";
+		const help =
+			" Put the folder back. To start a new sync, first rename " +
+			destination +
+			STATE_END +
+			". Its folder safety can hold files of yours.";
 		if (!stat(destination)) throw problem("folder_lost", "The synced folder is missing: " + destination + "." + help);
 		directory(destination);
 		place = open_place(destination, destination + STATE_END, settings.device);
@@ -125,10 +135,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
-	 * Check who syncs which cloud folder. With another key or another folder, all files here would look deleted.
+	 * Check who syncs which cloud folder. With a key of another person or workspace, or with another folder, all files
+	 * here would look deleted.
 	 */
 	async function open_round() {
-		const { source: _source, destination: _destination, ...identity } = await identify();
+		const identity = await identify();
 		const saved = state.about.get("sync");
 		settings = { device: device ?? saved?.device ?? "pc", exclude: exclude ?? saved?.exclude ?? [] };
 		if (saved) {
@@ -138,10 +149,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				["workspaceId", "The workspace of the key"],
 				["sponsorUserId", "The person of the key"],
 				["serviceAccountId", "The service account of the key"],
-				["rootId", "The cloud folder at " + source],
+				["rootId", "The workspace folder at " + source],
 			]) {
 				if (identity[key] === saved.identity[key]) continue;
-				throw problem("other_source", what + " is not the one that was synced here before. Nothing was changed.");
+				const help = " Use the key and the folder of the last sync, or give another local folder with --to.";
+				const message = what + " is not the one that was synced here before. Nothing was changed.";
+				throw problem("other_source", message + help);
 			}
 			check_folder(saved);
 		} else {
@@ -154,17 +167,19 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		skipped = [...SKIPPED_NAMES, ...settings.exclude];
 	}
 
-	/** Clean up after a round that was stopped in the middle. */
+	/**
+	 * Clean up after a round that was stopped in the middle.
+	 */
 	async function recover() {
-		report.safety.push(...(await recover_tmp(place)));
+		const { saved, busy } = await recover_tmp(place);
+		report.safety.push(...saved);
+		for (const name of busy) report.notes.push({ why: "busy", path: name });
 		const move = state.about.get("move");
 		if (!move) return;
 		await finish_move(place, move);
 		state.save([{ in: "about", id: "move", row: null }]);
 	}
-	// #endregion both folders are the right ones
 
-	// #region cloud
 	function cloud_item(item) {
 		const { nodeId: id, name, kind, locked, status, contentVersion, restricted, readOnly, parentNodeId } = item ?? {};
 		const isRow =
@@ -172,8 +187,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			["file", "folder"].includes(kind) &&
 			typeof locked === "boolean";
 		if (!isRow) throw failure("files/list", "invalid_response", "Incomplete item in the folder listing.");
-		const state = locked ? "locked" : status === "pending" ? "pending" : "ready";
-		const needsVersion = kind === "file" && state === "ready";
+		const itemState = locked ? "locked" : status === "pending" ? "pending" : "ready";
+		const needsVersion = kind === "file" && itemState === "ready";
 		if (parentNodeId === undefined || (needsVersion && typeof contentVersion !== "string")) {
 			throw failure("files/list", "old_server", "This server does not support sync yet.");
 		}
@@ -183,11 +198,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			// Null is the synced folder itself. The top of a workspace has no id.
 			parentId: parentNodeId === rootId ? null : parentNodeId,
 			name,
-			state,
+			state: itemState,
 			version: needsVersion ? contentVersion : null,
 			readOnly: readOnly === true,
 			restricted: restricted === true,
-			hidden: hidden_reason(name, skipped),
+			// A state folder in the synced folder would stop the next round.
+			hidden: is_state_folder(name) ? "skipped" : hidden_reason(name, skipped),
 			size: Number.isFinite(item.size) ? item.size : 0,
 		};
 	}
@@ -213,7 +229,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const items = new Map();
 		for (let cursor = null, isDone = false; !isDone;) {
 			const page = await request("files/list", { path: source, recursive: true, limit: 100, cursor });
-			if (!Array.isArray(page?.items) || typeof page.isDone !== "boolean" || (!page.isDone && !page.cursor)) {
+			const hasNext = page?.cursor && page.cursor !== cursor;
+			if (!Array.isArray(page?.items) || typeof page.isDone !== "boolean" || (!page.isDone && !hasNext)) {
 				throw failure("files/list", "invalid_response", "Incomplete folder listing.");
 			}
 			for (const item of page.items) items.set(item?.nodeId, cloud_item(item));
@@ -221,12 +238,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		}
 		// Another folder can take the path while the list runs.
 		if ((await root_id(state.about.get("sync").identity.workspaceId)) !== rootId) {
-			throw failure("source", "source_changed", "The cloud folder changed while it was listed.");
+			throw failure("source", "source_changed", "The workspace folder changed while it was listed.");
 		}
 		return connected(items);
 	}
 
-	/** The path of an item in the cloud, relative to the synced folder. */
+	/**
+	 * The path of an item in the cloud, relative to the synced folder.
+	 */
 	function cloud_path(id) {
 		const names = [];
 		for (let item = state.cloud.get(id); item; item = state.cloud.get(item.parentId)) names.unshift(item.name);
@@ -239,7 +258,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	async function read_cloud() {
 		let items = await list_cloud();
-		const isGone = (item) => state.base.has(item.id) && !items.has(item.id);
+		const is_gone = (item) => state.base.has(item.id) && !items.has(item.id);
 		// A list never enters a locked folder. Its items are gone for this caller.
 		function is_below_locked(item) {
 			for (let current = item; current; current = state.cloud.get(current.parentId)) {
@@ -247,7 +266,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			}
 			return false;
 		}
-		const asked = [...state.cloud.values()].filter((item) => isGone(item) && !is_below_locked(item));
+		const asked = [...state.cloud.values()].filter((item) => is_gone(item) && !is_below_locked(item));
 		const kept = [];
 		let isUnsure = false;
 		for (let start = 0; start < asked.length; start += STAT_BATCH_SIZE) {
@@ -273,10 +292,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		for (const id of state.cloud.keys()) if (!items.has(id)) changes.push({ in: "cloud", id, row: null });
 		state.save(changes);
 	}
-	// #endregion cloud
 
-	// #region local
-	/** Look at the folder until nothing in it is changing, but not for ever. */
+	/**
+	 * Look at the folder until nothing in it is changing, but not for ever.
+	 */
 	async function read_local() {
 		for (let turn = 0; ; turn++) {
 			const now = Date.now();
@@ -286,7 +305,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			skippedFileIds = place.fileIds ? scan.skippedFileIds : new Set();
 			let wait = 0;
 			for (const [file, look] of state.looks) {
-				if (look.kind === "folder" && same_text(path.extname(file), STATE_END)) {
+				if (look.kind === "folder" && is_state_folder(file)) {
 					throw problem("unsafe_path", "The destination holds another synced folder: " + file);
 				}
 				wait = Math.max(wait, (look.missingSince ?? look.since) + QUIET_MS - now);
@@ -321,34 +340,33 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		}
 		state.save(changes);
 	}
-	// #endregion local
 
-	// #region downloads
-	/** Stop before the first download when the disk is too small for all of them. */
-	function check_space() {
-		let files = 0;
+	/**
+	 * Stop before the first new file when the disk is too small for all new files of the plan.
+	 */
+	function check_space(writes) {
 		let bytes = 0;
-		for (const [id, item] of state.cloud) {
-			const row = state.base.get(id);
-			if (item.version === null || item.hidden || (row?.here && row.version === item.version)) continue;
-			files++;
-			bytes += item.size;
-		}
+		for (const { id } of writes) bytes += state.cloud.get(id).size;
 		const { bavail, bsize } = fs.statfsSync(place.tmp);
-		const sizes = files + " files to download, " + bytes + " bytes. Free on the disk: " + bavail * bsize + " bytes.";
+		const sizes =
+			writes.length + " files to download, " + bytes + " bytes. Free on the disk: " + bavail * bsize + " bytes.";
 		if (bytes > bavail * bsize) throw problem("disk_full", "The disk is too small. " + sizes);
 		process.stderr.write(sizes + "\n");
 	}
 
-	/** Get the bytes for these actions into `tmp/`. An item that fails is left for the next round. */
+	/**
+	 * Get the bytes for these actions into `tmp/`. An item that fails is left for the next round.
+	 */
 	async function download(actions) {
 		for (let attempt = 1; actions.length > 0; attempt++) {
 			if (attempt > 1) await sleep(250 * 2 ** (attempt - 2));
 			const paths = actions.map((action) => action.path);
 			const body = { fileNodeIds: actions.map((action) => action.id), savedOnly: true };
 			const signed = await request("files/download-urls", body, paths);
-			const links = new Map();
-			for (const link of [...(signed?.items ?? []), ...(signed?.errors ?? [])]) links.set(link.fileNodeId, link);
+			if (!Array.isArray(signed?.items) || !Array.isArray(signed.errors)) {
+				throw failure("files/download-urls", "invalid_response", "Incomplete answer about download links.");
+			}
+			const links = new Map([...signed.items, ...signed.errors].map((link) => [link?.fileNodeId, link]));
 
 			const queue = [...actions];
 			const again = [];
@@ -380,9 +398,6 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			report.retries += again.length;
 			actions = again;
 		}
-		if (Date.now() - lastProgress < 1000) return;
-		lastProgress = Date.now();
-		process.stderr.write((report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
 	}
 
 	function drop_download(id) {
@@ -390,10 +405,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		if (saved) fs.rmSync(saved.file, { force: true });
 		downloads.delete(id);
 	}
-	// #endregion downloads
 
-	// #region actions
-	/** Do one action. Return false when the plan is old: something on the disk is not as the plan saw it. */
+	/**
+	 * Do one action. Return false when the plan is old: something on the disk is not as the plan saw it.
+	 */
 	async function run(action) {
 		const { base, cloud, looks } = state;
 		const { id } = action;
@@ -421,8 +436,13 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			done = await do_local_action(place, action, looks, saved);
 		} catch (error) {
 			if (!["changed", "busy"].includes(error.code)) throw error;
-			// The action did nothing, so it must not look started.
-			state.save([...undo, moved]);
+			if (error.savedTo) report.safety.push(error.savedTo);
+			// The action did nothing, so it must not look started. Some programs put the old time back after an edit, and
+			// then a scan does not see it. So let the next scan read this file again.
+			const seen = looks.get(from ?? action.path);
+			const isOld = error.code === "changed" && seen?.hash;
+			const reread = isOld ? [{ in: "looks", id: from ?? action.path, row: { ...seen, hash: null } }] : [];
+			state.save([...undo, moved, ...reread]);
 			const key = id ?? action.path;
 			const count = (changedCounts.get(key) ?? 0) + 1;
 			changedCounts.set(key, count);
@@ -436,11 +456,15 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const rows = after_action(action, { ...saved, fileId: done.fileId }, base, cloud);
 		state.save([...rows, ...done.changes, moved]);
 		if (done.savedTo) report.safety.push(done.savedTo);
-		if (action.do === "write" && AGENT_FILE.test(action.path)) report.agentFiles.push(action.path);
+		// A rename can turn a file into one that agents follow, also a file inside a renamed folder.
+		const named = done.changes.filter(({ row }) => row?.kind === "file" && ["write", "rename"].includes(action.do));
+		for (const { id: file } of named) if (AGENT_FILE.test(file)) report.agentFiles.push(file);
 		return !done.hasCopy;
 	}
 
-	/** Do the actions of one plan. Return false when the folder must be read again before the next plan. */
+	/**
+	 * Do the actions of one plan. Return false when the folder must be read again before the next plan.
+	 */
 	async function run_all(actions) {
 		const needs_bytes = ({ do: what, id }) => ["write", "fetch"].includes(what) && !downloads.has(id) && !left.has(id);
 		for (const [index, action] of actions.entries()) {
@@ -448,14 +472,18 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			if (left.has(action.id)) continue;
 			if (!(await run(action))) return false;
 			report.actions[action.do] = (report.actions[action.do] ?? 0) + 1;
+			if (Date.now() - lastProgress < 1000) continue;
+			lastProgress = Date.now();
+			process.stderr.write((report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
 		}
 		return true;
 	}
 
-	/** Plan and act until both sides are the same. Return the last plan, with its notes. */
+	/**
+	 * Plan and act until both sides are the same. Return the last plan, with its notes.
+	 */
 	async function run_plans() {
 		const { base, cloud, looks } = state;
-		let hasSpace = false;
 		for (;;) {
 			const now = Date.now();
 			const tree = local_tree(place, looks, unsure, now);
@@ -472,12 +500,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			});
 			const actions = plan.actions.filter((action) => !left.has(action.id ?? action.path));
 			if (actions.length === 0) return { ...plan, ...tree };
-			if (!hasSpace && actions.some((action) => action.do === "write")) check_space();
-			hasSpace ||= actions.some((action) => action.do === "write");
+			const writes = actions.filter((action) => action.do === "write");
+			if (writes.length > 0) check_space(writes);
 			if (!(await run_all(actions))) await read_local();
 		}
 	}
-	// #endregion actions
 
 	try {
 		destination = check_destination(destination);
@@ -503,10 +530,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		report.status = report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
 		return { report, exitCode: report.status === "complete" ? 0 : 1 };
 	} catch (cause) {
-		const error = cause.stage ? cause : local_failure(cause);
+		const isFull = cause.code === "ENOSPC";
+		const known = isFull ? problem("disk_full", "The disk is full. Make space and sync again.") : cause;
+		const error = known.stage ? known : local_failure(known);
 		if (!error.recorded) record(error, source, 1, false);
 		report.status = "stopped";
-		if (error.code === "ENOSPC") error.message = "The disk is full. Make space and sync again.";
 		report.message = error.message;
 		report.runError = { stage: error.stage, code: error.code, status: error.status, message: error.message };
 		return { report, exitCode: error.code === "network_error" ? 3 : 1 };

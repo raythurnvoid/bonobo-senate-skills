@@ -96,7 +96,7 @@ export async function transfer(origin, target, item, store) {
  * The requests for one source folder, with the pace of the download limit. `record` gets each failed try.
  * `report` counts the retries and gets the name of the workspace.
  */
-export function open_source({ origin, source, destination, post, record, report }) {
+export function open_source({ origin, source, post, record, report }) {
 	let tokens = BATCH_SIZE;
 	let lastCharge = Date.now();
 
@@ -143,7 +143,8 @@ export function open_source({ origin, source, destination, post, record, report 
 
 	async function root_id(workspaceId) {
 		if (source === "/") return workspaceId;
-		const stat = (await request("files/stat", { paths: [source] })).items[0];
+		const stat = (await request("files/stat", { paths: [source] }))?.items?.[0];
+		if (!stat) throw failure("files/stat", "invalid_response", "Incomplete answer about the source folder.");
 		if (stat?.status === "denied" || stat?.item?.locked)
 			throw failure("files/stat", "permission_denied", "Source folder is locked.", 403);
 		if (stat?.status !== "found" || stat.item?.kind !== "folder" || !stat.item.nodeId) {
@@ -155,7 +156,7 @@ export function open_source({ origin, source, destination, post, record, report 
 	async function identify() {
 		const key = await request("auth/verify");
 		if (!key?.scopes?.includes("files:list") || !key.scopes.includes("files:download")) {
-			throw failure("auth/verify", "missing_scope", "Folder download needs files:list and files:download.", 403);
+			throw failure("auth/verify", "missing_scope", "This key needs the scopes files:list and files:download.", 403);
 		}
 		if (
 			![key.organizationId, key.workspaceId, key.sponsorUserId].every((id) => typeof id === "string" && id) ||
@@ -167,8 +168,6 @@ export function open_source({ origin, source, destination, post, record, report 
 		report.workspace = key.organizationName + "/" + key.workspaceName;
 		return {
 			origin,
-			source,
-			destination,
 			organizationId: key.organizationId,
 			workspaceId: key.workspaceId,
 			sponsorUserId: key.sponsorUserId,
@@ -197,7 +196,7 @@ export async function download_folder({ origin, source, destination, resume, pos
 	};
 	let lastProgress = 0;
 	const beforeCheckpoint = [];
-	const { request, root_id, identify } = open_source({ origin, source, destination, post, record, report });
+	const { request, root_id, identify } = open_source({ origin, source, post, record, report });
 
 	async function record(error, path, attempt, retry) {
 		const entry = {
@@ -368,7 +367,7 @@ export async function download_folder({ origin, source, destination, resume, pos
 						JSON.stringify(destination) +
 						"\n",
 				);
-				store = await open_download(destination, identity, resume);
+				store = await open_download(destination, { source, ...identity }, resume);
 				report.errors = store.errors;
 				for (const entry of beforeCheckpoint) await store.error(entry);
 				await store.begin_scan();

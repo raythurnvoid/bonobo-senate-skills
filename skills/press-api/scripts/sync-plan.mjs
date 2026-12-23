@@ -220,8 +220,9 @@ export function plan_sync(input) {
 
 		if (hash === row.writing?.hash || !(isKnown || row.leaving)) return false;
 		const gone = gone_as(row.id);
-		// The user put another file that sync knows at the path of a file that is gone.
-		if (gone && isKnown) return true;
+		// The user put another file that sync knows at the path of a file that is gone. When it has the unchanged bytes of
+		// the file that is gone, it must go like that one.
+		if (gone && isKnown && hash !== row.localHash) return true;
 		// What is at the path of a lost file can be an edit of it, so it must go too.
 		if (gone === "away") return false;
 		// Sync stopped. It had moved the file already, or the new file did not arrive.
@@ -326,7 +327,7 @@ export function plan_sync(input) {
 		// The user can rename a file to a skipped name. In two-way that must not count as a delete.
 		const isSkipped = twoWay && row.fileId != null && input.skippedFileIds?.has(row.fileId);
 		if (isSkipped && !row.skipped) notes.push({ why: "skipped", id: row.id });
-		if (isSkipped) leftAlone.add(row.id);
+		if (isSkipped || leftAlone.has(parentId)) leftAlone.add(row.id);
 		if (isSkipped || held.has(parentId) || (expected.has(row.id) && is_unsure(expected.get(row.id)))) held.add(row.id);
 	}
 
@@ -417,8 +418,12 @@ export function plan_sync(input) {
 		// restricted folder in the Trash may be sent again. A restore in the app keeps its list of people.
 		// The server marks the items inside a deleted folder a little later than the folder.
 		else if ((item.state === "trash" || parent === "trash") && item.restricted) result = "away";
-		else if (item.state === "trash" || parent === "trash") result = "trash";
-		else result = item.state;
+		else if (item.state === "trash" || parent === "trash") {
+			// Sync can make it again at its place here. The owner can have moved it into a restricted folder before the
+			// delete, and here more people could read it.
+			const opens = twoWay && at.has(id) && would_open(id, at.get(id).path);
+			result = opens ? "away" : "trash";
+		} else result = item.state;
 		standings.set(id, result);
 		return result;
 	}
@@ -426,6 +431,9 @@ export function plan_sync(input) {
 	// Files with the id of a lost file at another place: the user renamed that file and wrote a new one with its name, or
 	// put it over another file. Or it is a conflict copy, and the access was lost before the new version was here. These
 	// bytes must go too. Only the row of the lost file can tell, so the row stays until its copy is gone.
+	//
+	// The same for a file that went into a restricted folder. Its bytes would be sent as a new file or as the next version
+	// of an open file, and more people could read them.
 	const copyById = new Map();
 	for (const entry of local) {
 		if (entry.kind !== "file" || entry.fileId == null) continue;
@@ -435,10 +443,11 @@ export function plan_sync(input) {
 	const lostCopies = new Map();
 	const lostPaths = new Set();
 	for (const [id, row] of base) {
-		if (row.kind !== "file" || standing(id) !== "away") continue;
+		if (row.kind !== "file" || (standing(id) !== "away" && !twoWay)) continue;
 		if (leftAlone.has(id) && gone_as(id, true) !== "away") continue;
 		const copy = copyById.get(row.fileId) ?? copyById.get(row.writing?.fileId);
 		if (!copy || copy === at.get(id) || lostPaths.has(copy.path)) continue;
+		if (standing(id) !== "away" && !would_open(id, copy.path)) continue;
 		lostCopies.set(id, copy);
 		lostPaths.add(copy.path);
 		// A new folder around it must not go to the safety folder with this copy inside.
@@ -565,7 +574,7 @@ export function plan_sync(input) {
 	// True when the name of this item can still become free: our own cloud actions free it, or its place on the disk
 	// is not sure yet.
 	function gives_name(id) {
-		if (held.has(id)) return true;
+		if (held.has(id)) return !leftAlone.has(id);
 		if (standing(id) !== "ready") return false;
 		const wish = at.has(id) ? place_wish(id).go : missing_wish(id);
 		return wish === "move" || wish === "trash" || wish === "wait";
@@ -849,7 +858,7 @@ export function plan_sync(input) {
 				} else {
 					diskActions.push({ do: "remove", id, path: entry.path, ...must_find(entry) });
 				}
-			} else if (state === "away" || (twoWay && would_open(id, entry.path))) {
+			} else if (state === "away") {
 				diskActions.push({ do: "to-safety", id, path: entry.path, ...must_find(entry) });
 			} else if (row.localPlace?.parked) {
 				set_aside(entry, id, true);
@@ -964,10 +973,10 @@ export function plan_sync(input) {
 
 		// The cloud still has the old version, so a save that was cut off did not arrive.
 		const isUnsent = row.sending != null && item.state === "ready";
-		// Sync stopped after it moved the item, and the cloud has another place for it now. Keep in the row that this place
-		// is no wish of the user.
-		const isElsewhere = row.leaving && expected.get(id) !== path;
-		if (row.leaving || isUnsent || (entry.fileId ?? null) !== (row.fileId ?? null)) {
+		// Sync stopped after it moved the item, and the cloud has another place for it now. Or the user renamed a file with
+		// a free name. Keep in the row where it is, and that this place is no wish of the user.
+		const isElsewhere = (row.leaving || row.localPlace?.parked) && expected.get(id) !== path;
+		if (row.leaving || isElsewhere || isUnsent || (entry.fileId ?? null) !== (row.fileId ?? null)) {
 			const localPlace = isElsewhere ? { ...place_here(entry), aside: true } : row.localPlace;
 			const sending = isUnsent ? null : row.sending;
 			rowActions.push({ do: "settle", id, patch: { fileId: entry.fileId, leaving: false, localPlace, sending } });

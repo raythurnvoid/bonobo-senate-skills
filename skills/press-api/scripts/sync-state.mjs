@@ -6,15 +6,14 @@
 import { problem } from "./download-files.mjs";
 
 const FORMAT = 1;
-const DAY_MS = 24 * 60 * 60 * 1000;
+// Result codes of SQLite. The last 8 bits of an error say which one it is.
+const SQLITE_BUSY = 5;
+const SQLITE_FULL = 13;
 
 // - `about`: facts about the sync, for example who syncs which folder.
 // - `base`, `cloud`: the rows and items of `sync-plan.mjs`.
-// - `cursors`: the place in the change feed for each followed area.
-// - `refused`: the server's reason for each refused action. `denied`: items that the caller may not write.
 // - `looks`: what the last scan saw at each path, with the hash of the file.
-// - `sent`: how many files were deleted and sent, to stop a mass change.
-const TABLES = ["about", "base", "cloud", "cursors", "refused", "denied", "looks"];
+const TABLES = ["about", "base", "cloud", "looks"];
 
 async function open_database(file) {
 	const sqlite = await import("node:sqlite").catch(() => null);
@@ -32,8 +31,6 @@ export async function open_state(file) {
 	const database = await open_database(file);
 	const maps = {};
 	const statements = {};
-	let addSent;
-	let sent;
 
 	function in_transaction(work) {
 		database.exec("BEGIN IMMEDIATE");
@@ -43,7 +40,7 @@ export async function open_state(file) {
 		} catch (error) {
 			// On a full disk SQLite has ended the transaction already.
 			if (database.isTransaction !== false) database.exec("ROLLBACK");
-			throw error;
+			throw (error.errcode & 255) === SQLITE_FULL ? problem("ENOSPC", error.message) : error;
 		}
 	}
 
@@ -66,6 +63,9 @@ export async function open_state(file) {
 	}
 
 	try {
+		// The lock of the synced folder is a name on this computer. The same folder can also be open under its network
+		// path, or on another computer. So let nobody else open this file.
+		database.exec("PRAGMA locking_mode = EXCLUSIVE");
 		const { user_version: format } = database.prepare("PRAGMA user_version").get();
 		if (format !== 0 && format !== FORMAT) {
 			throw problem("invalid_state", "Another version of this program wrote the sync state. Update the program.");
@@ -78,7 +78,6 @@ export async function open_state(file) {
 				for (const table of TABLES) {
 					database.exec(`CREATE TABLE ${table} (id TEXT PRIMARY KEY, row TEXT NOT NULL) WITHOUT ROWID`);
 				}
-				database.exec("CREATE TABLE sent (at INTEGER NOT NULL, deletes INTEGER NOT NULL, sends INTEGER NOT NULL)");
 				database.exec(`PRAGMA user_version = ${FORMAT}`);
 			});
 		}
@@ -91,37 +90,18 @@ export async function open_state(file) {
 				remove: database.prepare(`DELETE FROM ${table} WHERE id = ?`),
 			};
 		}
-		addSent = database.prepare("INSERT INTO sent (at, deletes, sends) VALUES (?, ?, ?)");
-		sent = database.prepare("SELECT at, deletes, sends FROM sent").all();
 	} catch (error) {
 		database.close();
 		if (error.code !== "ERR_SQLITE_ERROR" && !(error instanceof SyntaxError)) throw error;
-		throw problem("invalid_state", "The sync state cannot be read: " + error.message);
+		if ((error.errcode & 255) === SQLITE_BUSY) throw problem("busy", "Another sync is writing this destination.");
+		const help =
+			" To start a new sync, first rename the folder of this file. Its folder safety can hold files of yours.";
+		throw problem("invalid_state", "The sync state cannot be read: " + file + " (" + error.message + ")." + help);
 	}
 
 	return {
 		...maps,
 		save,
-
-		/** Count files that went to the Trash or were sent. */
-		add_sent(at, { deletes = 0, sends = 0 }) {
-			in_transaction(() => {
-				database.prepare("DELETE FROM sent WHERE at <= ?").run(at - DAY_MS);
-				addSent.run(at, deletes, sends);
-			});
-			sent = [...sent.filter((row) => row.at > at - DAY_MS), { at, deletes, sends }];
-		},
-
-		/** The counts of the last 24 hours. */
-		last_day(now) {
-			const total = { deletes: 0, sends: 0 };
-			for (const row of sent) {
-				if (row.at <= now - DAY_MS) continue;
-				total.deletes += row.deletes;
-				total.sends += row.sends;
-			}
-			return total;
-		},
 
 		close() {
 			database.close();
