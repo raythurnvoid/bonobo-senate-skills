@@ -69,7 +69,9 @@ List the children of a folder, or everything below it.
 
 - Body: `{ path, cursor: null, limit: 100 }`. Optional: `recursive`, `kind: "file" | "folder"`, `extension`, `contentTypePrefixes`, and `order: "asc" | "desc"`. `scanLimit` is accepted and ignored. The page size is at most 100.
 - Order: without `recursive`, direct children in name order, or reverse name order with `order: "desc"`. A cursor works only with the order it was made for. With `recursive: true`, path order.
-- Success: `{ items, cursor, isDone }`. Items have `path`, `name`, `kind`, `nodeId`, `contentType`, `updatedAt`, `status`, `size`, `locked`, and `readOnly`. A file's status is `pending` until its upload is confirmed, then `ready`. Folders and locked items have `status: null`. Missing sizes are `null`. `readOnly` is the item's own flag, or `null` for a locked item. A parent's true flag does not make its child's field true.
+- Success: `{ items, cursor, isDone }`. Items have `path`, `name`, `kind`, `nodeId`, `contentType`, `updatedAt`, `status`, `size`, `locked`, `readOnly`, `contentVersion`, `restricted`, and `parentNodeId`. A file's status is `pending` until its upload is confirmed, then `ready`. Folders and locked items have `status: null`. Missing sizes are `null`. `readOnly` is the item's own flag, or `null` for a locked item. A parent's true flag does not make its child's field true.
+- Versions: `contentVersion` changes each time the saved bytes of a file change, and stays the same after a rename or a move. Compare it only for equality. It can also change while the bytes stay the same. It is `null` for folders, locked items, and `pending` files.
+- Folders: `restricted` is `true` for a folder with its own access list, and `null` for files and locked items. `parentNodeId` is the ID of the folder that holds the item, or `null` at the top of the workspace.
 - Pages: keep every other field unchanged while you follow `cursor`. Stop when `isDone` is `true`; the last page has `cursor: null`. A short page is not the end. Move and Rename can change what appears ahead of the cursor. An invalid cursor, a change of caller or root, or a recursive folder that is no longer safe to enter can end a listing. Report the partial result. A 503 `listing_busy` can be retried with the same cursor. Do not inspect or edit the sealed cursor.
 - Filters: `extension: "md"` selects one extension. For type families, use `recursive: true` and 1 to 8 `contentTypePrefixes`, with no extension. Values are whole families such as `image/` or exact types such as `image/png`; `image/p` is an exact type, not a prefix search. Filters use indexes. Narrowing the output does not open locked folders.
 - Locked items: list a readable folder to see its locked children. A locked row gives file facts, not content or custom fields. Recursive reads show a locked folder once and never enter it. A guest with an exact folder share may get 403 for `/`; list the shared path instead.
@@ -81,7 +83,7 @@ Say for each path whether something is there. The CLI is `stat <path>... [--expe
 
 - Body: `{ paths }`, 1 to 100 absolute paths, not `/`.
 - Success: `{ items: [{ path, status, item? }] }`, in the order sent.
-  - `found` comes with `item`, the same shape as a `list` item. A locked item in a readable folder is `found` with `locked: true`.
+  - `found` comes with `item`, the same shape as a `list` item without `parentNodeId`. A locked item in a readable folder is `found` with `locked: true`.
   - `denied` is a path inside a locked folder. It answers the same whether the name exists or not.
   - `missing` means nothing is there.
 
@@ -242,9 +244,11 @@ For a whole folder, use the [resumable download command](download.md).
 
 Get temporary download links by node ID.
 
-- Body: `{ fileNodeIds, expiresInSeconds?, download? }`. Send at most 20 IDs to avoid clipping.
+- Body: `{ fileNodeIds, expiresInSeconds?, download?, savedOnly? }`. Send at most 20 IDs to avoid clipping.
 - Success: `items`, `errors`, and `truncated`. Each item has its authorized URL and file facts. Maximum URL life is 900 seconds. `download: true` asks for attachment download.
-- Check every per-ID error; a locked ID says `Permission denied`.
+- Without `savedOnly`, the server first saves text that somebody is typing, and that makes a new version. `savedOnly: true` gives the last saved bytes and changes nothing. Use it for a copy that you refresh often.
+- `contentVersion` of an item is the version of exactly the bytes behind its URL, the same value as in `list`.
+- Check every per-ID error. A locked file or folder says `Permission denied`. An item in the Trash, a missing or `pending` file, and a folder say `Not found`.
 - URLs are temporary credentials. Do not publish or log them. Files scope checks remain separate from AI transcript access.
 
 ## Read-only flag (`files/read-only/get`, `files/read-only/set`)
