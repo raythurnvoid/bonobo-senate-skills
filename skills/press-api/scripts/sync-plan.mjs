@@ -189,7 +189,13 @@ export function plan_sync(input) {
 	for (const entry of local) if (entry.fileId != null) diskIds.add(entry.fileId);
 	// Also of an item that is about to come back: its old file can be at the path of another item.
 	const knownIds = new Set();
-	for (const row of base.values()) if (row.fileId != null) knownIds.add(row.fileId);
+	// Each file that is here, as its id and its bytes.
+	const ownBytes = new Set();
+	for (const row of base.values()) {
+		if (row.fileId == null) continue;
+		knownIds.add(row.fileId);
+		if (row.here) ownBytes.add(row.fileId + " " + row.localHash);
+	}
 
 	// "trash" or "away" when the item is gone in the cloud. `standing` below knows more, but it needs to know first
 	// which entry is which item. An item with a skipped name is not here, so it counts as "away", but not with `isSkipped`.
@@ -221,8 +227,8 @@ export function plan_sync(input) {
 		if (hash === row.writing?.hash || !(isKnown || row.leaving)) return false;
 		const gone = gone_as(row.id);
 		// The user put another file that sync knows at the path of a file that is gone. When it has the unchanged bytes of
-		// the file that is gone, it must go like that one.
-		if (gone && isKnown && hash !== row.localHash) return true;
+		// the file that is gone, it must go like that one. But two files can have the same bytes from the start.
+		if (gone && isKnown && (hash !== row.localHash || ownBytes.has(fileId + " " + hash))) return true;
 		// What is at the path of a lost file can be an edit of it, so it must go too.
 		if (gone === "away") return false;
 		// Sync stopped. It had moved the file already, or the new file did not arrive.

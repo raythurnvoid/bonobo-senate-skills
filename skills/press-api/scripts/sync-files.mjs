@@ -469,17 +469,27 @@ async function delete_if_unchanged(file, expect) {
 
 /**
  * Clean `tmp/` after a stop. A download can go. A file of the user is deleted only when it still has the
- * bytes that its name says. Return the files that went to `safety/`, and the names of the files that another program
- * holds open. Those stay for the next round.
+ * bytes that its name says, or when it is only a second name of a file that is still in the folder. Return the files
+ * that went to `safety/`, and the names of the files that another program holds open. Those stay for the next round.
  */
-export async function recover_tmp(place) {
+export async function recover_tmp(place, looks) {
+	function is_in_folder(file) {
+		// On some disks all files can have the same id. Then an edit could look like a file that is still in the folder.
+		if (!place.fileIds) return false;
+		const id = file_id(big_stat(file));
+		return [...looks].some(([name, look]) => {
+			const entry = look.fileId === id && big_stat(path.join(place.root, name));
+			return entry && file_id(entry) === id;
+		});
+	}
+
 	const saved = [];
 	const busy = [];
 	for (const name of fs.readdirSync(place.tmp)) {
 		const file = path.join(place.tmp, name);
 		const user = /^user-(?<hash>[0-9a-f]{64})-[0-9a-f]{8}-(?<name>.+)$/u.exec(name)?.groups;
 		try {
-			if (!user) await retry(() => fs.rmSync(file, { force: true }));
+			if (!user || is_in_folder(file)) await retry(() => fs.rmSync(file, { force: true }));
 			else if (!(await delete_if_unchanged(file, user.hash))) saved.push(await move_to_safety(place, file, user.name));
 		} catch (error) {
 			if (error.code !== "busy") throw error;
@@ -573,7 +583,9 @@ async function remove_folder(place, action) {
 async function replace_file(place, action, download) {
 	const full = await check(place, action.path, { ...action, kind: "file" });
 	const old = user_file(place, name_of(action.path), action.expect);
-	const seen = facts_of(big_stat(full));
+	const read = big_stat(full);
+	if (!read) throw changed(action.path);
+	const seen = facts_of(read);
 	if (place.links) fs.linkSync(full, old);
 	else fs.copyFileSync(full, old, fs.constants.COPYFILE_EXCL);
 	try {
@@ -582,9 +594,15 @@ async function replace_file(place, action, download) {
 			// not have its bytes. So look before each try.
 			const entry = big_stat(full);
 			if (!entry || !same_facts(seen, facts_of(entry))) throw changed(action.path);
-			// Windows never replaces a file with its "Read-only" mark.
-			if (process.platform === "win32") fs.chmodSync(full, 0o666);
-			fs.renameSync(download.file, full);
+			// Windows never replaces a file with its "Read-only" mark. Put the mark back when the file stays.
+			const isMarked = process.platform === "win32" && (entry.mode & 0o200n) === 0n;
+			if (isMarked) fs.chmodSync(full, 0o666);
+			try {
+				fs.renameSync(download.file, full);
+			} catch (error) {
+				if (isMarked && fs.existsSync(full)) fs.chmodSync(full, 0o444);
+				throw error;
+			}
 		});
 	} catch (error) {
 		fs.unlinkSync(old);

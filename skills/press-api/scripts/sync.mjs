@@ -106,6 +106,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	// Items and paths that this round leaves alone, with the note for the report.
 	const left = new Map();
 	const changedCounts = new Map();
+	// The problem when the disk has no space for the new files. Then nothing more is loaded in this round, but all other
+	// actions still run: a file whose access is lost must go.
+	let noSpace = null;
+	let isSizeShown = false;
 
 	function record(error, where, attempt, retry) {
 		const { stage, code, status, message } = error;
@@ -171,7 +175,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * Clean up after a round that was stopped in the middle.
 	 */
 	async function recover() {
-		const { saved, busy } = await recover_tmp(place);
+		const { saved, busy } = await recover_tmp(place, state.looks);
 		report.safety.push(...saved);
 		for (const name of busy) report.notes.push({ why: "busy", path: name });
 		const move = state.about.get("move");
@@ -342,16 +346,18 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
-	 * Stop before the first new file when the disk is too small for all new files of the plan.
+	 * Load nothing when the disk is too small for all new files of the plan.
 	 */
 	function check_space(writes) {
+		if (writes.length === 0) return;
 		let bytes = 0;
 		for (const { id } of writes) bytes += state.cloud.get(id).size;
 		const { bavail, bsize } = fs.statfsSync(place.tmp);
 		const sizes =
 			writes.length + " files to download, " + bytes + " bytes. Free on the disk: " + bavail * bsize + " bytes.";
-		if (bytes > bavail * bsize) throw problem("disk_full", "The disk is too small. " + sizes);
-		process.stderr.write(sizes + "\n");
+		if (bytes > bavail * bsize) noSpace = problem("disk_full", "The disk is too small. " + sizes);
+		else if (!isSizeShown) process.stderr.write(sizes + "\n");
+		isSizeShown = true;
 	}
 
 	/**
@@ -384,7 +390,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						report.bytes += saved.size;
 					} catch (cause) {
 						const error = cause.stage ? cause : local_failure(cause);
-						if (error.code === "ENOSPC") throw error;
+						if (error.code === "ENOSPC") {
+							noSpace = error;
+							return;
+						}
 						const isOver = ["permission_denied", "not_found", "invalid_response"].includes(error.code);
 						const retry = attempt < MAX_ATTEMPTS && !isOver;
 						record(error, action.path, attempt, retry);
@@ -405,6 +414,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		if (saved) fs.rmSync(saved.file, { force: true });
 		downloads.delete(id);
 	}
+
+	// A local file that sync does not know has no id, and `set-aside` names it only in `from`.
+	const key_of = (action) => action.id ?? action.path ?? action.from;
+	const needs_bytes = ({ do: what, id }) => ["write", "fetch"].includes(what) && !downloads.has(id);
+	/**
+	 * This action must wait for the next round.
+	 */
+	const is_left = (action) => left.has(key_of(action)) || (noSpace !== null && needs_bytes(action));
 
 	/**
 	 * Do one action. Return false when the plan is old: something on the disk is not as the plan saw it.
@@ -443,7 +460,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			const isOld = error.code === "changed" && seen?.hash;
 			const reread = isOld ? [{ in: "looks", id: from ?? action.path, row: { ...seen, hash: null } }] : [];
 			state.save([...undo, moved, ...reread]);
-			const key = id ?? action.path;
+			const key = key_of(action);
 			const count = (changedCounts.get(key) ?? 0) + 1;
 			changedCounts.set(key, count);
 			if (error.code === "busy" || count === MAX_CHANGED) {
@@ -466,10 +483,13 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * Do the actions of one plan. Return false when the folder must be read again before the next plan.
 	 */
 	async function run_all(actions) {
-		const needs_bytes = ({ do: what, id }) => ["write", "fetch"].includes(what) && !downloads.has(id) && !left.has(id);
 		for (const [index, action] of actions.entries()) {
-			if (needs_bytes(action)) await download(actions.slice(index).filter(needs_bytes).slice(0, BATCH_SIZE));
-			if (left.has(action.id)) continue;
+			if (needs_bytes(action) && !is_left(action)) {
+				const rest = actions.slice(index).filter((each) => needs_bytes(each) && !is_left(each));
+				check_space(rest.filter((each) => each.do === "write"));
+				if (!noSpace) await download(rest.slice(0, BATCH_SIZE));
+			}
+			if (is_left(action)) continue;
 			if (!(await run(action))) return false;
 			report.actions[action.do] = (report.actions[action.do] ?? 0) + 1;
 			if (Date.now() - lastProgress < 1000) continue;
@@ -498,10 +518,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				conflict_name: (name, kind) => make_conflict_name(name, kind, settings.device, new Date()),
 				park_name: (id) => ".bonobo-parked-" + createHash("sha256").update(id).digest("hex").slice(0, 16),
 			});
-			const actions = plan.actions.filter((action) => !left.has(action.id ?? action.path));
+			const actions = plan.actions.filter((action) => !is_left(action));
+			if (actions.length === 0 && noSpace) throw noSpace;
 			if (actions.length === 0) return { ...plan, ...tree };
-			const writes = actions.filter((action) => action.do === "write");
-			if (writes.length > 0) check_space(writes);
 			if (!(await run_all(actions))) await read_local();
 		}
 	}
