@@ -39,6 +39,9 @@ const [SILENT_MS, SHORT_SILENT_MS] = [30_000, 10_000];
 const MAX_WAITS = 3;
 // How often an action may find another disk than the plan saw. After that, the next round tries again.
 const MAX_CHANGED = 3;
+// The synced folder must stay locked for this long before its copies go. A manager often restricts a folder first and
+// adds the people after that.
+const LOCKED_MS = 15 * 60_000;
 
 // These notes can go away by themselves. The round is not complete while there is one.
 const WAITING = ["pending", "busy", "changed", "cannot-read", "not-downloaded", "no-space", "failed"];
@@ -113,13 +116,15 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		safety: [],
 		notes: [],
 	};
-	const { request, root_id, identify } = open_source({ origin, source, post, record, report });
+	const { request, root_id, identify_key } = open_source({ origin, source, post, record, report });
 	let close;
 	let state;
 	let place;
 	let settings;
 	let skipped;
 	let rootId;
+	// True when the caller lost the synced folder itself. Then its copies go, and nothing is read from the cloud.
+	let rootLost = false;
 	let unsure = [];
 	let skippedFileIds = new Set();
 	let lastProgress = 0;
@@ -177,12 +182,55 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	/**
+	 * The caller cannot open the synced folder at its path. Return only when the server said two times, at least 15
+	 * minutes apart, that this folder is locked. Every other answer stops the round and changes nothing.
+	 */
+	async function check_locked(error, id) {
+		if (!["permission_denied", "missing_folder"].includes(error.code)) throw error;
+		// By path, everything inside a locked folder is "denied", also a name that does not exist. A folder that moved is
+		// "missing". Only the answer by id is about this folder.
+		const { items, errors } = (await request("files/download-urls", { fileNodeIds: [id], savedOnly: true })) ?? {};
+		const isLocked =
+			items?.length === 0 &&
+			errors?.length === 1 &&
+			errors[0]?.fileNodeId === id &&
+			errors[0].errorCode === "permission_denied";
+		if (!isLocked) {
+			state.save([{ in: "about", id: "locked", row: null }]);
+			throw error;
+		}
+
+		const now = Date.now();
+		// A time in the future means that the clock was wrong. Start again then.
+		if (!(state.about.get("locked")?.since <= now)) state.save([{ in: "about", id: "locked", row: { since: now } }]);
+		const end = state.about.get("locked").since + LOCKED_MS;
+		if (now < end) {
+			const message =
+				`You cannot open ${source} any more. Nothing was changed. If this is still so after ` +
+				`${new Date(end).toLocaleString()}, the next sync deletes the copies in ${destination}. Files that you ` +
+				`changed or made there go to ${destination}${STATE_END}/safety. ` +
+				"Is this a mistake? Ask a manager of the folder or the workspace.";
+			throw failure(error.stage, "permission_denied", message, 403);
+		}
+		rootLost = true;
+	}
+
+	/**
 	 * Check who syncs which cloud folder. With a key of another person or workspace, or with another folder, all files
 	 * here would look deleted.
 	 */
 	async function open_round() {
-		const identity = await identify();
+		const caller = await identify_key();
 		const saved = state.about.get("sync");
+		let rootError = null;
+		const identity = {
+			...caller,
+			rootId: await root_id(caller.workspaceId).catch((error) => {
+				if (!saved) throw error;
+				rootError = error;
+				return saved.identity.rootId;
+			}),
+		};
 		settings = { device: device ?? saved?.device ?? "pc", exclude: exclude ?? saved?.exclude ?? [] };
 		if (saved) {
 			for (const [key, what] of [
@@ -198,6 +246,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				const message = what + " is not the one that was synced here before. Nothing was changed.";
 				throw problem("other_source", message + help);
 			}
+			if (rootError) await check_locked(rootError, identity.rootId);
+			else if (state.about.has("locked")) state.save([{ in: "about", id: "locked", row: null }]);
 			await check_folder(saved);
 		} else {
 			directory(destination, true);
@@ -655,6 +705,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				base,
 				cloud,
 				...tree,
+				rootLost,
 				twoWay: false,
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
@@ -697,7 +748,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state = await open_state(path.join(destination + STATE_END, "state.sqlite"));
 		await open_round();
 		process.stderr.write(JSON.stringify(report.workspace) + "  " + source + " -> " + destination + "\n");
-		await read_cloud();
+		if (!rootLost) await read_cloud();
 		mark_skipped();
 		await read_local();
 		await recover();
@@ -711,6 +762,13 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const missing = [...state.looks].filter(([, look]) => look.missingSince !== undefined);
 		add_notes([...notes, ...unsure, ...waiting, ...missing.map(([file]) => ({ why: "changed", path: file }))]);
 		if (noLoads) throw noLoads;
+		if (rootLost) {
+			const message =
+				`You cannot open ${source} any more. Copies deleted: ${report.actions.remove ?? 0}. Files and folders of ` +
+				`yours that moved to ${destination}${STATE_END}/safety: ${report.safety.length}. Items that are still in ` +
+				`${destination}: ${report.notes.length}.`;
+			throw failure("files/stat", "permission_denied", message, 403);
+		}
 		report.status = report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
 		return { report, exitCode: report.status === "complete" ? 0 : 1 };
 	} catch (cause) {

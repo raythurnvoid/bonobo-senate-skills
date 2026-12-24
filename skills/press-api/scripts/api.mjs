@@ -45,6 +45,9 @@ Files:
                                   conflict name with --device in it, or goes to <dir>.bonobo-sync/safety.
                                   --exclude skips a name, for example *.log. Both options are remembered. New
                                   --exclude names replace the old ones, and --exclude "" clears them.
+                                  When you cannot open the workspace folder any more, sync only says so. If that is
+                                  still so 15 minutes later, the next sync deletes the unchanged copies. Files that
+                                  you changed or made go to <dir>.bonobo-sync/safety.
   write <path> --from <file | -> [--if-revision <revision>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>...                 Create folders and the folders above them, like mkdir -p. All or nothing.

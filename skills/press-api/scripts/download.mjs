@@ -165,7 +165,7 @@ export function open_source({ origin, source, post, record, report }) {
 		return stat.item.nodeId;
 	}
 
-	async function identify() {
+	async function identify_key() {
 		const key = await request("auth/verify");
 		if (!key?.scopes?.includes("files:list") || !key.scopes.includes("files:download")) {
 			throw failure("auth/verify", "missing_scope", "This key needs the scopes files:list and files:download.", 403);
@@ -176,7 +176,6 @@ export function open_source({ origin, source, post, record, report }) {
 		) {
 			throw failure("auth/verify", "invalid_response", "The API did not return the key identity.");
 		}
-		const rootId = await root_id(key.workspaceId);
 		report.workspace = key.organizationName + "/" + key.workspaceName;
 		return {
 			origin,
@@ -184,11 +183,15 @@ export function open_source({ origin, source, post, record, report }) {
 			workspaceId: key.workspaceId,
 			sponsorUserId: key.sponsorUserId,
 			serviceAccountId: key.serviceAccountId,
-			rootId,
 		};
 	}
 
-	return { request, root_id, identify };
+	async function identify() {
+		const identity = await identify_key();
+		return { ...identity, rootId: await root_id(identity.workspaceId) };
+	}
+
+	return { request, root_id, identify_key, identify };
 }
 
 export async function download_folder({ origin, source, destination, resume, post }) {
