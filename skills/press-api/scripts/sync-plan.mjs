@@ -19,7 +19,8 @@
 //   something else of the same `kind` is there, the user took the delete back.
 //
 // Row of `base`:
-//   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped }
+//   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped,
+//     own }
 //   - `parentId` is null for an item directly inside the synced folder.
 //   - The two hashes can differ: the server changes line ends and removes a byte order mark.
 //   - `here`: the item was on the disk after the last sync. Only then a missing file means "deleted here".
@@ -31,6 +32,7 @@
 //   - `sending`: hash of the bytes that sync was about to save in the cloud.
 //   - `skipped`: the user skips this name now, or the name of a folder that it is in, in the cloud or here. Leave the
 //     item alone on both sides.
+//   - `own`: the user made these bytes, and the cloud has the same ones. When the synced folder is lost, the file stays.
 //   - `localPlace`: { parentId, name, parked, aside } when the item is at another place on this disk. The name is
 //     a path when the item is inside a folder that exists only here. With `parked` or `aside`, sync gave this name and
 //     not the user, so it is never sent.
@@ -892,7 +894,8 @@ export function plan_sync(input) {
 				else if (wish !== "wait" && row.localPlace?.parked) set_aside(entry, id, true);
 				else if (wish === "send") rowActions.push({ do: "forget", id });
 				else if (wish === "kept") notes.push({ why: "folder-kept", id, path: entry.path });
-			} else if (!is_changed(id)) {
+				// A file that the user had before the first sync can be the only one, so it is no copy.
+			} else if (!is_changed(id) && !(input.rootLost && row.own)) {
 				// "Replace" in the app puts the old file in the Trash and uploads a new one to its path. Keep the old file until
 				// the new one is loaded. Only the word "Trash" allows this: without it the caller may have lost access.
 				const next = new_file_for(id);
@@ -991,7 +994,7 @@ export function plan_sync(input) {
 					rowActions.push({ do: "settle", id, patch });
 				} else if (same_bytes(entry, bytes.hash)) {
 					const { hash: localHash, fileId } = entry;
-					const patch = { version: item.version, cloudHash: bytes.hash, localHash, fileId };
+					const patch = { version: item.version, cloudHash: bytes.hash, localHash, fileId, own: true };
 					rowActions.push({ do: "settle", id, patch });
 				} else if (changedHere) {
 					set_aside(entry, id, false);
@@ -1361,7 +1364,8 @@ export function after_action(action, done, base, cloud) {
 		case "join": {
 			const { version = null, cloudHash = null, localHash = null, fileId } = action;
 			const { kind, parentId, name } = item;
-			const joined = base_row({ id, kind, parentId, name, version, cloudHash, localHash, fileId, ...placed });
+			const bytes = { version, cloudHash, localHash, fileId, own: true };
+			const joined = base_row({ id, kind, parentId, name, ...bytes, ...placed });
 			if (action.instead === undefined) return [joined];
 			// What was in the old folder is in this one now. Without this, an edit in there would look like a new file.
 			const changes = [forget(action.instead), joined];
@@ -1384,7 +1388,7 @@ export function after_action(action, done, base, cloud) {
 			const isNew = action.expect === null || action.instead !== undefined;
 			const written = isNew
 				? { id, kind, parentId, name, ...bytes, ...placed }
-				: { ...row, ...bytes, leaving: false, writing: null, sending: null };
+				: { ...row, ...bytes, leaving: false, writing: null, sending: null, own: false };
 			const old = action.instead === undefined ? [] : [forget(action.instead)];
 			return [...old, base_row(written), cloud_row({ ...item, version: done.version })];
 		}

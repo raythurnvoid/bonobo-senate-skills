@@ -39,8 +39,8 @@ const [SILENT_MS, SHORT_SILENT_MS] = [30_000, 10_000];
 const MAX_WAITS = 3;
 // How often an action may find another disk than the plan saw. After that, the next round tries again.
 const MAX_CHANGED = 3;
-// The synced folder must stay locked for this long before its copies go. A manager often restricts a folder first and
-// adds the people after that.
+// Two looks this far apart must say that the synced folder is locked before its copies go. A manager often restricts a
+// folder first and adds the people after that.
 const LOCKED_MS = 15 * 60_000;
 
 // These notes can go away by themselves. The round is not complete while there is one.
@@ -173,7 +173,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// Do not count a file that was on its way in the last round. If that round was killed, the only file can be in `tmp/`,
 		// and then sync made the folder empty, not the user.
 		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped && !row.leaving);
-		if (hasFiles && fs.readdirSync(destination).length === 0) {
+		if (hasFiles && !rootLost && fs.readdirSync(destination).length === 0) {
 			throw problem("folder_lost", "The synced folder is empty: " + destination + "." + help);
 		}
 		if (place.rootFileId !== saved.rootFileId) {
@@ -206,9 +206,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const end = state.about.get("locked").since + LOCKED_MS;
 		if (now < end) {
 			const message =
-				`You cannot open ${source} any more. Nothing was changed. If this is still so after ` +
-				`${new Date(end).toLocaleString()}, the next sync deletes the copies in ${destination}. Files that you ` +
-				`changed or made there go to ${destination}${STATE_END}/safety. ` +
+				`You cannot open the workspace folder of this sync any more. Nothing was changed. If this is still so ` +
+				`after ${new Date(end).toLocaleString()}, the next sync deletes the copies in ${destination}. Files that ` +
+				`you changed or made there go to ${destination}${STATE_END}/safety. ` +
 				"Is this a mistake? Ask a manager of the folder or the workspace.";
 			throw failure(error.stage, "permission_denied", message, 403);
 		}
@@ -764,9 +764,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		if (noLoads) throw noLoads;
 		if (rootLost) {
 			const message =
-				`You cannot open ${source} any more. Copies deleted: ${report.actions.remove ?? 0}. Files and folders of ` +
-				`yours that moved to ${destination}${STATE_END}/safety: ${report.safety.length}. Items that are still in ` +
-				`${destination}: ${report.notes.length}.`;
+				`You cannot open the workspace folder of this sync any more. Copies deleted: ${report.actions.remove ?? 0}. ` +
+				`Files and folders of yours that moved to ${destination}${STATE_END}/safety: ${report.safety.length}. ` +
+				`Items that are still in ${destination}: ${fs.readdirSync(destination).length}.`;
 			throw failure("files/stat", "permission_denied", message, 403);
 		}
 		report.status = report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
