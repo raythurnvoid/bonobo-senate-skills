@@ -136,9 +136,11 @@ function file_id(entry) {
 }
 
 function facts_of(entry) {
-	return { size: Number(entry.size), mtime: String(entry.mtimeNs), fileId: file_id(entry) };
+	const { size, mtimeNs, ctimeNs } = entry;
+	return { size: Number(size), mtime: String(mtimeNs), ctime: String(ctimeNs), fileId: file_id(entry) };
 }
 
+// `ctime` is not in here, because a second name for the file (a hard link) changes it too.
 function same_facts(a, b) {
 	return a.size === b.size && a.mtime === b.mtime && a.fileId === b.fileId;
 }
@@ -260,9 +262,11 @@ export async function scan_folder(root, looks, now, skipped) {
 		}
 		const facts = facts_of(entry);
 		const isSame = last?.kind === "file" && same_facts(last, facts);
-		// A renamed file keeps its id, so do not read it again.
 		const known = isSame ? last : byFileId.get(facts.fileId);
-		const { hash = null, textHash = null, problem: why = null } = known && same_facts(known, facts) ? known : {};
+		// A program can save the same number of bytes and put the old time back. Only `ctime` shows that edit, so read the
+		// file again when it is another one. A rename changes it too. Then this reads one file more than needed.
+		const isKnown = known && same_facts(known, facts) && known.ctime === facts.ctime;
+		const { hash = null, textHash = null, problem: why = null } = isKnown ? known : {};
 		return { kind: "file", ...facts, since: isSame ? since : now, hash, textHash, problem: why };
 	}
 
@@ -271,8 +275,9 @@ export async function scan_folder(root, looks, now, skipped) {
 		if (look.kind !== "file" || now - look.since < QUIET_MS || look.hash) continue;
 		const full = path.join(root, file);
 		const content = await read_content(full, look.size);
-		const after = await fs.promises.lstat(full, { bigint: true }).catch(() => null);
-		if (after && same_facts(look, facts_of(after))) Object.assign(look, content);
+		const entry = await fs.promises.lstat(full, { bigint: true }).catch(() => null);
+		const after = entry && facts_of(entry);
+		if (after && same_facts(look, after) && look.ctime === after.ctime) Object.assign(look, content);
 		else Object.assign(look, { since: now, hash: null });
 	}
 

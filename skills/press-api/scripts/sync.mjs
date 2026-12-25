@@ -221,8 +221,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// Do not count a file that was on its way in the last round. If that round was killed, the only file can be in `tmp/`,
 		// and then sync made the folder empty, not the user.
 		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped && !row.leaving);
-		if (hasFiles && !rootLost && fs.readdirSync(destination).length === 0) {
-			throw problem("folder_lost", "The synced folder is empty: " + destination + "." + help);
+		// The system or an --exclude name can leave a file in a folder that is empty for the user.
+		const isEmpty = fs.readdirSync(destination).every((name) => is_skipped_name(name, skipped));
+		if (hasFiles && !rootLost && isEmpty) {
+			throw problem("folder_lost", "The synced folder has no files to sync any more: " + destination + "." + help);
 		}
 		if (place.rootFileId !== saved.rootFileId) {
 			throw problem("folder_lost", "Another folder is now at " + destination + "." + help);
@@ -292,6 +294,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			exclude: exclude ?? saved?.exclude ?? [],
 			twoWay: isTwoWay,
 		};
+		skipped = [...SKIPPED_NAMES, ...settings.exclude];
 		if (saved) {
 			for (const [key, what] of [
 				["origin", "The server"],
@@ -308,6 +311,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			}
 			if (rootError) await check_locked(rootError, identity.rootId);
 			else if (state.about.has("locked")) state.save([{ in: "about", id: "locked", row: null }]);
+			mark_skipped();
 			await check_folder(saved);
 		} else {
 			directory(destination, true);
@@ -317,7 +321,6 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const about = { identity, rootFileId: place.rootFileId, ...settings };
 		if (!isDeepStrictEqual(saved, about)) state.save([{ in: "about", id: "sync", row: about }]);
 		rootId = identity.rootId;
-		skipped = [...SKIPPED_NAMES, ...settings.exclude];
 		report.mode = isTwoWay ? "two-way" : "one-way";
 		if (isTwoWay && !rootLost) {
 			sender = open_sender({ origin, state, place, source, rootId, request, post, content_type });
@@ -932,10 +935,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	/**
 	 * Save and report which changes did not go to the cloud, and why.
 	 */
-	function report_sends({ waiting, asks }) {
+	function report_sends({ unsent, waiting, asks }) {
 		const about = (id, row) => ({ in: "about", id, row });
-		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", waiting.length || null)]);
-		report.waiting = waiting.length;
+		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)]);
+		report.waiting = waiting;
 		const messages = [];
 		const all = stops.get("all");
 		if (all?.code === "shared") {
@@ -943,7 +946,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			messages.push(
 				"Sync sends your changes only while no other person can open the workspace. Now " + why + ".",
 				sent > 0 ? "Sync stopped sending. Changes sent before that: " + sent + "." : "Nothing was sent.",
-				"Downloads go on.",
+				"Downloads go on, except for files that you renamed or moved here.",
 			);
 		} else if (all) {
 			messages.push("The cloud changed again and again while sync was sending. The next sync tries again.");
@@ -969,9 +972,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 					"cloud does not take, or an empty file.",
 			);
 		}
-		if (waiting.length > 0) {
+		if (waiting > 0) messages.push("Changes that wait: " + waiting + ".");
+		if (never + waiting > 0) {
 			messages.push(
-				"Changes that wait: " + waiting.length + ". They stay in " + destination + ".",
+				"They stay in " + destination + ".",
 				"When a file that you changed goes away in the cloud, your version goes to " +
 					destination +
 					STATE_END +
@@ -1011,13 +1015,16 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const arrow = settings.twoWay ? " <-> " : " -> ";
 		process.stderr.write(JSON.stringify(report.workspace) + "  " + source + arrow + destination + "\n");
 		if (!rootLost) await read_cloud();
-		mark_skipped();
 		await read_local();
 		await recover();
 		const { notes, local, waiting: unsent, asks } = await run_plans();
 		await recover();
+		// A refused change does not wait: the next sync cannot send it either.
+		let refused = 0;
 		for (const { id, path: file, ask } of unsent) {
-			if (!left.has(id ?? file)) notes.push({ why: ask ? "waits-for-yes" : "not-sent", id, path: file });
+			const note = left.get(id ?? file);
+			if (!note) notes.push({ why: ask ? "waits-for-yes" : "not-sent", id, path: file });
+			else if (note.why === "refused") refused++;
 		}
 
 		const waiting = local
@@ -1026,7 +1033,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// These were missing at the last look, and the round had no time left for a second one.
 		const missing = [...state.looks].filter(([, look]) => look.missingSince !== undefined);
 		add_notes([...notes, ...unsure, ...waiting, ...missing.map(([file]) => ({ why: "changed", path: file }))]);
-		if (settings.twoWay) report_sends({ waiting: unsent, asks });
+		if (settings.twoWay) report_sends({ unsent: unsent.length, waiting: unsent.length - refused, asks });
 		if (noLoads) throw noLoads;
 		if (rootLost) {
 			const message =

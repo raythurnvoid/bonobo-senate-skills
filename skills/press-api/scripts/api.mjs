@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.0";
+const VERSION = "1.13.1";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -46,6 +46,9 @@ Files:
                                   <dir>.bonobo-sync/safety.
                                   --exclude skips a name, for example *.log. Both options are remembered. New
                                   --exclude names replace the old ones, and --exclude "" clears them.
+                                  These names are always skipped, in both directions. The report names only those in the
+                                  workspace: claude.md, claude.local.md, .claude, .git, node_modules, desktop.ini,
+                                  thumbs.db, .ds_store, ~$*, .~lock.*, *.tmp, *.swp, *.part and *.crdownload.
                                   When you cannot open the workspace folder any more, sync only says so. If that is
                                   still so 15 minutes later, the next sync deletes the unchanged copies. Files that
                                   you changed or made go to <dir>.bonobo-sync/safety. Files with an --exclude
@@ -56,19 +59,26 @@ Files:
                                   files:write, and a workspace of your personal organization.
                                   It sends only while no other person can open the workspace. One public link, one
                                   restricted folder, or one folder that is shared on its own, also with a plugin, stops
-                                  all sends. Then the report says why, downloads go on, and your changes wait in <dir>.
+                                  all sends. Then the report says why, and your changes wait in <dir>. Downloads go on,
+                                  except for files that you renamed or moved there.
                                   A restricted folder in the Trash also stops sending. Restore it and open it for
                                   everyone, or delete it for ever. Restoring is safer: nobody can undo a delete for ever.
                                   Plugins and service accounts can still read what you send. For example, a plugin gets
                                   a folder while an upload into it runs: it can read that file. Or you delete a
                                   restricted folder for ever while a changed copy of its file still waits here: the
                                   copy can go into an open folder, and a plugin with the whole workspace can read it.
-                                  Not sent: a change of a PDF, an image or another file that is not text, an empty file,
-                                  and a name that the workspace does not take. New files that are not text need a plan
-                                  with uploads. The report names each one.
+                                  Text files are .md .txt .log .html .htm .json .jsonc .yaml .yml .toml .ini .csv .tsv
+                                  .css .js .cjs .mjs .jsx .ts .tsx .sh .sql. Every other file, for example a PDF, an
+                                  image, .py or .xml, is sent one time, when it is new. Its later changes are not sent.
+                                  It needs a plan with uploads.
+                                  Also not sent: an empty file, a text over 900,000 bytes or not in UTF-8, and a name
+                                  that the workspace does not take. The report names each one.
+                                  A file that you move into a skipped folder counts as deleted: in the cloud it goes to
+                                  the Trash.
                                   Sync asks first when you deleted more than 200 files in 24 hours, or more than half of
                                   10 or more files, and when it would send more than 100 files in 24 hours. --yes
-                                  accepts what the last sync asked.
+                                  accepts what the last sync asked. With fewer than 10 files it does not ask before it
+                                  deletes them all, but it stops when the folder has no file to sync left.
   write <path> --from <file | -> [--if-revision <revision>] [--folder-id <node id>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>... [--folder-id <node id>]
