@@ -1,6 +1,8 @@
-// One round of a sync: make a local folder equal to a cloud folder. One-way: nothing is sent to the cloud.
+// One round of a sync: make a local folder equal to a cloud folder. One-way: nothing is sent to the cloud. Two-way: the
+// changes of the user go to the cloud too, but only while no other person can open the workspace.
 //
-// `sync-plan.mjs` decides what to do, `sync-files.mjs` does it on the disk, and `sync-state.mjs` remembers it.
+// `sync-plan.mjs` decides what to do, `sync-files.mjs` does it on the disk, `sync-send.mjs` in the cloud, and
+// `sync-state.mjs` remembers it.
 // This file asks the server, runs the actions, and stops when it is not sure that both folders are the right ones.
 //
 // One rule holds for every item that cannot be done now, for example an open file: it never stops, hides or delays the
@@ -27,6 +29,7 @@ import {
 	SKIPPED_NAMES,
 } from "./sync-files.mjs";
 import { after_action, before_action, plan_sync } from "./sync-plan.mjs";
+import { is_send, open_sender, send_kind } from "./sync-send.mjs";
 import { open_state } from "./sync-state.mjs";
 
 const STATE_END = ".bonobo-sync";
@@ -39,15 +42,42 @@ const [SILENT_MS, SHORT_SILENT_MS] = [30_000, 10_000];
 const MAX_WAITS = 3;
 // How often an action may find another disk than the plan saw. After that, the next round tries again.
 const MAX_CHANGED = 3;
+// How often one round reads the cloud again because it changed while sync was sending.
+const MAX_CLOUD_READS = 3;
+const HOUR_MS = 60 * 60_000;
 // Two looks this far apart must say that the synced folder is locked before its copies go. A manager often restricts a
 // folder first and adds the people after that.
 const LOCKED_MS = 15 * 60_000;
 
 // These notes can go away by themselves. The round is not complete while there is one.
-const WAITING = ["pending", "busy", "changed", "cannot-read", "not-downloaded", "no-space", "failed"];
+const WAITING = [
+	"pending",
+	"busy",
+	"changed",
+	"cannot-read",
+	"not-downloaded",
+	"no-space",
+	"failed",
+	"not-sent",
+	"waits-for-yes",
+	"cloud-busy",
+];
+
+// Local changes with these notes can never go to the cloud as they are. "only-here" is something inside such a folder.
+const NEVER_SENT = ["bad-name", "empty", "not-text", "text-too-big", "read-only", "refused", "only-here"];
 
 // Agents on this computer follow these files, and other people can write them.
 const AGENT_FILE = /(?:^|\/)(?:agents\.md|\.agents\/.+|[^/]+\.(?:sh|ps1|bat|cmd|[cm]?js|ts|py))$/iu;
+
+// Why the server says that another person can open the workspace.
+const SHARED = {
+	not_personal: "it is not in your personal organization, so other people can be invited",
+	public_link: "a file in it has a public link",
+	restricted_folder:
+		"it has a restricted folder. One in the Trash counts too: restore it and open it for everyone, or delete it for " +
+		"ever. Restoring is safer, because nobody can undo a delete for ever",
+	shared_folder: "a folder or a file in it is shared on its own, with a person, a service account or a plugin",
+};
 
 function is_state_folder(folder) {
 	const end = path.extname(folder);
@@ -104,7 +134,11 @@ function check_destination(destination) {
 	return destination;
 }
 
-export async function sync_folder({ origin, source, destination, device, exclude, post }) {
+/**
+ * `twoWay`: also send local changes. Only the first sync of a folder can set it. `yes`: the user accepts the questions
+ * of the last round. `content_type` gives the type of an upload by its name.
+ */
+export async function sync_folder({ origin, source, destination, device, exclude, twoWay, yes, post, content_type }) {
 	const report = {
 		status: "running",
 		source,
@@ -142,6 +176,17 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	// is loaded in this round, but all other actions still run: a file whose access is lost must go.
 	let noLoads = null;
 	let isSizeShown = false;
+	// Only for two-way.
+	let sender = null;
+	// What the server does not take any more in this round: "all", "text" or "upload", with its reason.
+	const stops = new Map();
+	// How often the cloud was not as the plan saw it, by item.
+	const againCounts = new Map();
+	let isCloudOld = false;
+	// The user said yes to a question. Then the changes of this round do not count for the next one.
+	let isAccepted = false;
+	let cloudReads = 0;
+	let sent = 0;
 
 	function record(error, where, attempt, retry) {
 		const { stage, code, status, message } = error;
@@ -155,18 +200,21 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	function leave(action, error, why) {
 		if (error.code === "ENOSPC") noLoads = error;
-		left.set(key_of(action), note_of(error, action.path ?? action.from, why));
+		left.set(key_of(action), note_of(error, action.path ?? action.from ?? cloud_path(action.id), why));
 	}
 
 	/**
 	 * A missing, empty or other folder must not look like a folder in which the user deleted everything.
 	 */
 	async function check_folder(saved) {
+		const unsent = state.about.get("unsent");
 		const help =
 			" Put the folder back. To start a new sync, first rename " +
 			destination +
 			STATE_END +
-			". Its folder safety can hold files of yours.";
+			". Its folder safety can hold files of yours." +
+			(saved.twoWay ? " A new two-way sync needs an empty folder, so use another path with --to." : "") +
+			(unsent ? " It does not know the " + unsent + " changes that were not sent yet." : "");
 		if (!stat(destination)) throw problem("folder_lost", "The synced folder is missing: " + destination + "." + help);
 		directory(destination);
 		place = await open_place(destination, destination + STATE_END, settings.device);
@@ -220,8 +268,16 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * here would look deleted.
 	 */
 	async function open_round() {
-		const caller = await identify_key();
 		const saved = state.about.get("sync");
+		const isTwoWay = saved ? (saved.twoWay ?? false) : twoWay;
+		if (twoWay && !isTwoWay) {
+			const message = "This folder has a one-way sync, and that cannot change. Nothing was changed.";
+			throw problem("one_way", message + " For a two-way sync, choose a new empty folder with --to.");
+		}
+		const caller = await identify_key(["files:list", "files:download", ...(isTwoWay ? ["files:write"] : [])]);
+		if (isTwoWay && caller.serviceAccountId !== null) {
+			throw problem("wrong_key", "A two-way sync needs a personal key, not the key of a service account.");
+		}
 		let rootError = null;
 		const identity = {
 			...caller,
@@ -231,7 +287,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				return saved.identity.rootId;
 			}),
 		};
-		settings = { device: device ?? saved?.device ?? "pc", exclude: exclude ?? saved?.exclude ?? [] };
+		settings = {
+			device: device ?? saved?.device ?? "pc",
+			exclude: exclude ?? saved?.exclude ?? [],
+			twoWay: isTwoWay,
+		};
 		if (saved) {
 			for (const [key, what] of [
 				["origin", "The server"],
@@ -252,11 +312,46 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		} else {
 			directory(destination, true);
 			place = await open_place(destination, destination + STATE_END, settings.device);
+			if (isTwoWay) await check_two_way();
 		}
 		const about = { identity, rootFileId: place.rootFileId, ...settings };
 		if (!isDeepStrictEqual(saved, about)) state.save([{ in: "about", id: "sync", row: about }]);
 		rootId = identity.rootId;
 		skipped = [...SKIPPED_NAMES, ...settings.exclude];
+		report.mode = isTwoWay ? "two-way" : "one-way";
+		if (isTwoWay && !rootLost) {
+			sender = open_sender({ origin, state, place, source, rootId, request, post, content_type });
+		}
+	}
+
+	/**
+	 * Check the folder and the workspace of a new two-way sync.
+	 */
+	async function check_two_way() {
+		if (fs.readdirSync(destination).length > 0) {
+			// Nobody could tell a new file from one that was deleted in the cloud long ago.
+			throw problem("not_empty", "A new two-way sync needs an empty folder. This one is not empty: " + destination);
+		}
+		if (!place.fileIds) {
+			const message = "This disk gives a file a new id when it moves, for example a USB stick with FAT.";
+			throw problem("wrong_disk", message + " A two-way sync needs a disk with NTFS, or a one-way sync.");
+		}
+		if (source === "/") return;
+		// The folder is there already, so this makes nothing. It only asks if the server would take a change.
+		const answer = await post("files/mkdir", { paths: [source], unsharedOnly: true }).catch(() => null);
+		const { errorCode: code, reason } = answer?.json ?? {};
+		// All other reasons can go away. Until then the changes wait, and downloads work.
+		if (answer?.ok || ["not_ready", "move_busy"].includes(code) || (code === "shared" && reason !== "not_personal"))
+			return;
+		if (code === "shared") {
+			const message = "A two-way sync works only in a workspace of your personal organization. This one is ";
+			throw problem("not_personal", message + report.workspace + ". Use a one-way sync here.");
+		}
+		if (code === "invalid_input") {
+			throw failure("files/mkdir", "old_server", "This server does not support two-way sync yet.");
+		}
+		const message = "The server did not say if it takes your changes. Try again.";
+		throw failure("files/mkdir", answer ? "api_error" : "network_error", message, answer?.status);
 	}
 
 	/**
@@ -272,7 +367,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	function cloud_item(item) {
-		const { nodeId: id, name, kind, locked, status, contentVersion, restricted, readOnly, parentNodeId } = item ?? {};
+		const { nodeId: id, name, kind, locked, status, contentVersion, readOnly, parentNodeId } = item ?? {};
 		const isRow =
 			[id, name].every((text) => typeof text === "string" && text) &&
 			["file", "folder"].includes(kind) &&
@@ -292,7 +387,6 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			state: itemState,
 			version: needsVersion ? contentVersion : null,
 			readOnly: readOnly === true,
-			restricted: restricted === true,
 			// A state folder in the synced folder would stop the next round.
 			hidden: is_state_folder(name) ? "skipped" : hidden_reason(name, skipped),
 			size: Number.isFinite(item.size) ? item.size : 0,
@@ -597,10 +691,27 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	// A local file that sync does not know has no id, and `set-aside` names it only in `from`.
 	const key_of = (action) => action.id ?? action.path ?? action.from;
 	const needs_bytes = ({ do: what, id }) => ["write", "fetch"].includes(what) && !downloads.has(id);
+	const is_stopped = (action) => is_send(action) && (stops.has("all") || stops.has(send_kind(action)));
 	/**
 	 * This action must wait for the next round.
 	 */
-	const is_left = (action) => left.has(key_of(action)) || (noLoads !== null && needs_bytes(action));
+	const is_left = (action) =>
+		left.has(key_of(action)) || (noLoads !== null && needs_bytes(action)) || is_stopped(action);
+
+	/**
+	 * The action did nothing, because the disk is not as the plan saw it, or a program holds the file.
+	 */
+	function put_off(action, error) {
+		// Some programs put the old time back after an edit, and then a scan does not see it. So let the next scan read this
+		// file again.
+		const file = action.from ?? action.path;
+		const seen = state.looks.get(file);
+		if (error.code === "changed" && seen?.hash) state.save([{ in: "looks", id: file, row: { ...seen, hash: null } }]);
+		const key = key_of(action);
+		const count = (changedCounts.get(key) ?? 0) + 1;
+		changedCounts.set(key, count);
+		if (error.code === "busy" || count === MAX_CHANGED) leave(action, error);
+	}
 
 	/**
 	 * Do one action. Return false when something on the disk is not as the plan saw it. Then the folder must be read again
@@ -640,16 +751,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				leave(action, error);
 				return false;
 			}
-			// The action did nothing, so it must not look started. Some programs put the old time back after an edit, and
-			// then a scan does not see it. So let the next scan read this file again.
-			const seen = looks.get(from ?? action.path);
-			const isOld = error.code === "changed" && seen?.hash;
-			const reread = isOld ? [{ in: "looks", id: from ?? action.path, row: { ...seen, hash: null } }] : [];
-			state.save([...undo, ...reread]);
-			const key = key_of(action);
-			const count = (changedCounts.get(key) ?? 0) + 1;
-			changedCounts.set(key, count);
-			if (error.code === "busy" || count === MAX_CHANGED) leave(action, error);
+			// The action did nothing, so it must not look started.
+			state.save(undo);
+			put_off(action, error);
 			return false;
 		} finally {
 			drop_download(id);
@@ -668,7 +772,91 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		report.actions[action.do] = (report.actions[action.do] ?? 0) + 1;
 		if (Date.now() - lastProgress < 1000) return;
 		lastProgress = Date.now();
-		process.stderr.write((report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
+		const sends = sender ? sent + " changes sent, " : "";
+		process.stderr.write(sends + (report.actions.write ?? 0) + " files saved, " + report.bytes + " bytes loaded.\n");
+	}
+
+	/**
+	 * The files that went to the cloud or to its Trash in the last 24 hours. The planner asks the user when there are many.
+	 */
+	const recent_sends = () => (state.about.get("sent") ?? []).filter(({ hour }) => hour > Date.now() - 24 * HOUR_MS);
+
+	function sent_change(action) {
+		const deletes = action.do === "trash" ? action.files : 0;
+		const sends = ["text", "upload"].includes(send_kind(action)) ? 1 : 0;
+		if (isAccepted || deletes + sends === 0) return [];
+		const hours = recent_sends();
+		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+		const now = hours.find((each) => each.hour === hour) ?? { hour, deletes: 0, sends: 0 };
+		const row = { hour, deletes: now.deletes + deletes, sends: now.sends + sends };
+		return [{ in: "about", id: "sent", row: [...hours.filter((each) => each !== now), row] }];
+	}
+
+	/**
+	 * Send changes to the cloud until one does not go as planned. Return false when the folder must be read again before
+	 * the next plan.
+	 */
+	async function send_all(actions) {
+		const { base, cloud } = state;
+		let isRight = true;
+		// Without an answer, the next call would wait in vain too.
+		let isAnswered = true;
+		while (actions.length > 0 && isRight && isAnswered) {
+			const outcomes = await sender.send(actions);
+			const busy = [];
+			for (const [action, outcome] of outcomes) {
+				const { done, error, stop, refused, code } = outcome;
+				const where = action.path ?? cloud_path(action.id);
+				if (done) {
+					state.save([...sent_change(action), ...after_action(action, done, base, cloud)]);
+					sent++;
+					count_action(action);
+				} else if (error && ["changed", "busy"].includes(error.code)) {
+					put_off(action, error);
+					isRight = false;
+					// Its empty file in the cloud must go before the next try.
+					if (outcome.isInCloud) isCloudOld = true;
+				} else if (error) {
+					record(error.stage ? error : local_failure(error), where, 1, false);
+					leave(action, error);
+				} else if (stop) {
+					stops.set(stop, { code, reason: outcome.reason });
+				} else if (refused) {
+					left.set(key_of(action), { why: "refused", path: where, code: refused });
+				} else if (outcome.pending) {
+					left.set(key_of(action), { why: "pending", path: where });
+				} else if (outcome.busy) {
+					busy.push([key_of(action), { why: "cloud-busy", path: where, code: outcome.busy }]);
+				} else if (outcome.lost && code) {
+					left.set(key_of(action), { why: "not-sent", path: where, code });
+				} else {
+					// The cloud is another one than in the plan, or no answer came. The others can still go out before the next look:
+					// each call checks its own items.
+					isCloudOld = true;
+					if (outcome.lost) isAnswered = false;
+					const count = (againCounts.get(key_of(action)) ?? 0) + 1;
+					againCounts.set(key_of(action), count);
+					if (count === 2) left.set(key_of(action), { why: "not-sent", path: where, code });
+				}
+			}
+			if (busy.length > 0 && !(await pause(place, 2000))) for (const [key, note] of busy) left.set(key, note);
+			actions = actions.filter((action) => !outcomes.has(action) && !is_left(action));
+		}
+		return isRight;
+	}
+
+	/**
+	 * Read the cloud again, because it changed while sync was sending. After some times, stop sending in this round.
+	 */
+	async function follow_cloud() {
+		isCloudOld = false;
+		if (cloudReads === MAX_CLOUD_READS) {
+			stops.set("all", { code: "cloud_changes" });
+			return;
+		}
+		cloudReads++;
+		await read_cloud();
+		mark_skipped();
 	}
 
 	/**
@@ -678,6 +866,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function run_all(actions) {
 		let isRight = true;
 		for (const [index, action] of actions.entries()) {
+			// Read the folder first when something on the disk was not as the plan saw it.
+			if (is_send(action)) return isRight && (await send_all(actions.slice(index)));
 			if (action.do === "check-trash") {
 				// Plan again after each call, so that a file that must go does not wait for all questions.
 				await check_trash(actions.slice(index, index + BATCH_SIZE));
@@ -698,15 +888,25 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	async function run_plans() {
 		const { base, cloud, looks } = state;
+		const asked = state.about.get("asks") ?? [];
+		if (sender) await send_all(sender.cut_uploads());
 		for (;;) {
+			if (isCloudOld) {
+				await follow_cloud();
+				if (!stops.has("all")) await send_all(sender.cut_uploads());
+			}
 			const now = Date.now();
 			const tree = local_tree(place, looks, unsure, now);
-			const plan = plan_sync({
+			const input = {
 				base,
 				cloud,
 				...tree,
 				rootLost,
-				twoWay: false,
+				twoWay: settings.twoWay,
+				lastDay: {
+					deletes: recent_sends().reduce((sum, { deletes }) => sum + deletes, 0),
+					sends: recent_sends().reduce((sum, { sends }) => sum + sends, 0),
+				},
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
 				fetched,
@@ -714,10 +914,71 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				is_left,
 				conflict_name: (name, kind) => make_conflict_name(name, kind, settings.device, new Date()),
 				park_name: (id) => ".bonobo-parked-" + createHash("sha256").update(id).digest("hex").slice(0, 16),
-			});
+			};
+			let plan = plan_sync(input);
+			// The user said yes to a number of files. When there are more now, ask again.
+			const is_accepted = ({ ask, files }) => asked.some((old) => old.ask === ask && files <= old.files);
+			const confirmed = yes ? plan.asks.filter(is_accepted).map(({ ask }) => ask) : [];
+			if (confirmed.length > 0) {
+				isAccepted = true;
+				state.save([{ in: "about", id: "sent", row: null }]);
+				plan = plan_sync({ ...input, lastDay: { deletes: 0, sends: 0 }, confirmed });
+			}
 			if (plan.actions.length === 0) return { ...plan, ...tree };
 			if (!(await run_all(plan.actions))) await read_local();
 		}
+	}
+
+	/**
+	 * Save and report which changes did not go to the cloud, and why.
+	 */
+	function report_sends({ waiting, asks }) {
+		const about = (id, row) => ({ in: "about", id, row });
+		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", waiting.length || null)]);
+		report.waiting = waiting.length;
+		const messages = [];
+		const all = stops.get("all");
+		if (all?.code === "shared") {
+			const why = SHARED[all.reason] ?? SHARED.shared_folder;
+			messages.push(
+				"Sync sends your changes only while no other person can open the workspace. Now " + why + ".",
+				sent > 0 ? "Sync stopped sending. Changes sent before that: " + sent + "." : "Nothing was sent.",
+				"Downloads go on.",
+			);
+		} else if (all) {
+			messages.push("The cloud changed again and again while sync was sending. The next sync tries again.");
+		}
+		if (stops.has("text")) messages.push("There are no credits left, so sync sends no text.");
+		if (stops.has("upload"))
+			messages.push("The plan has no uploads, or the storage is full, so sync sends no other files.");
+		for (const { ask, files } of asks) {
+			const what =
+				ask === "mass-delete"
+					? "You deleted " +
+						files +
+						" files here in 24 hours. They are still in the cloud. To put them in the Trash there too"
+					: files + " files here are new or changed in 24 hours. The new ones are not sent yet. To send them";
+			messages.push(what + ", run the same command again with --yes.");
+		}
+		const never = report.notes.filter(({ why }) => NEVER_SENT.includes(why)).length;
+		if (never > 0) {
+			messages.push(
+				"Files and folders that cannot go to the cloud: " +
+					never +
+					". The notes say why, for example a name that the " +
+					"cloud does not take, or an empty file.",
+			);
+		}
+		if (waiting.length > 0) {
+			messages.push(
+				"Changes that wait: " + waiting.length + ". They stay in " + destination + ".",
+				"When a file that you changed goes away in the cloud, your version goes to " +
+					destination +
+					STATE_END +
+					"/safety.",
+			);
+		}
+		if (messages.length > 0) report.message = messages.join(" ");
 	}
 
 	/**
@@ -747,13 +1008,17 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		close = await lock(destination + STATE_END, "Another sync is writing this destination.");
 		state = await open_state(path.join(destination + STATE_END, "state.sqlite"));
 		await open_round();
-		process.stderr.write(JSON.stringify(report.workspace) + "  " + source + " -> " + destination + "\n");
+		const arrow = settings.twoWay ? " <-> " : " -> ";
+		process.stderr.write(JSON.stringify(report.workspace) + "  " + source + arrow + destination + "\n");
 		if (!rootLost) await read_cloud();
 		mark_skipped();
 		await read_local();
 		await recover();
-		const { notes, local } = await run_plans();
+		const { notes, local, waiting: unsent, asks } = await run_plans();
 		await recover();
+		for (const { id, path: file, ask } of unsent) {
+			if (!left.has(id ?? file)) notes.push({ why: ask ? "waits-for-yes" : "not-sent", id, path: file });
+		}
 
 		const waiting = local
 			.filter((entry) => entry.busy)
@@ -761,6 +1026,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// These were missing at the last look, and the round had no time left for a second one.
 		const missing = [...state.looks].filter(([, look]) => look.missingSince !== undefined);
 		add_notes([...notes, ...unsure, ...waiting, ...missing.map(([file]) => ({ why: "changed", path: file }))]);
+		if (settings.twoWay) report_sends({ waiting: unsent, asks });
 		if (noLoads) throw noLoads;
 		if (rootLost) {
 			const message =

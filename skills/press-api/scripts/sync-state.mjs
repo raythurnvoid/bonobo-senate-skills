@@ -97,7 +97,9 @@ export async function open_state(file) {
 		if (error.code !== "ERR_SQLITE_ERROR" && !(error instanceof SyntaxError)) throw error;
 		if ((error.errcode & 255) === SQLITE_BUSY) throw problem("busy", "Another sync is writing this destination.");
 		const help =
-			" To start a new sync, first rename the folder of this file. Its folder safety can hold files of yours.";
+			" To start a new sync, first rename the folder of this file. Its folder safety can hold files of yours." +
+			" A new two-way sync needs an empty folder, so use another path with --to. Then copy the changes that were not" +
+			" sent yet into it.";
 		throw problem("invalid_state", "The sync state cannot be read: " + file + " (" + error.message + ")." + help);
 	}
 

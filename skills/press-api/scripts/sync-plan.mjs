@@ -15,8 +15,9 @@
 // - `folderFileId`: the file id of the folder that the action writes into. When the user swaps two folders, a path
 //   leads to another folder, and a private file could land in an open one.
 // An id that is null is not checked: that is the synced folder itself, or a disk without file ids.
-// - `there`: only for "trash". The file id of another entry that has the path of the deleted item now, or null. When
-//   something else of the same `kind` is there, the user took the delete back.
+// - `there`, `files`: only for "trash". `files` counts the files in it. `there` is the file id of another entry that has
+//   the path of the deleted item now, or null. When something else of the same `kind` is there, the user took the delete
+//   back.
 //
 // Row of `base`:
 //   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped,
@@ -38,9 +39,8 @@
 //     not the user, so it is never sent.
 //
 // Item of `cloud`:
-//   { id, kind, parentId, name, state, version, readOnly, restricted, hidden }
+//   { id, kind, parentId, name, state, version, readOnly, hidden }
 //   - `state` is "ready", "pending" (still uploading), "locked", "trash", or "away" (gone, reason unknown).
-//   - `restricted`: this folder has its own list of people.
 //   - `hidden`: why this name cannot be on this disk (it is skipped or not safe), or null. The notes show it.
 //
 // Entry of `local`:
@@ -52,7 +52,7 @@
 //     The last two are a reason for the notes, or null.
 //   - `skippedInside`: this folder holds an entry with a skipped name.
 //
-// The answer is { actions, notes, asks }.
+// The answer is { actions, notes, asks, waiting }.
 // - `actions`, in this order:
 //   - only rows change: "forget", "settle", "join" (a new cloud item and a local entry are the same).
 //   - on the disk: "make-folder", "write", "rename", "park" (a free name for a moment), "set-aside" (a conflict
@@ -60,11 +60,13 @@
 //   - a question: "check-trash" (is this item in the Trash? Put the answer in `inTrash` and plan again). Only files
 //     that must leave go before it.
 //   - in the cloud: "save", "send-new", "send-folder", "move", "trash".
-// - `notes`: { why, id, path }, what stays different. `why` is "changed-here", "read-only", "refused", "pending",
-//   "locked", "only-here", "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", "waiting" (for the place
-//   of an item that the caller leaves alone), "not-downloaded" (the old file is still at the path of this new one), or the
-//   reason in `hidden`, `badName` or `problem`.
-// - `asks`: { ask, files }. "mass-delete", "first-send" and "many-sends" wait until the user accepts them.
+// - `notes`: { why, id, path }, what stays different. `why` is "changed-here", "read-only", "pending", "locked", "only-here",
+//   "name-taken", "name-clash", "edited-in-trash", "folder-kept", "skipped", "waiting" (for the place of an item that the
+//   caller leaves alone), "not-downloaded" (the old file is still at the path of this new one), or the reason in `hidden`,
+//   `badName` or `problem`.
+// - `asks`: { ask, files }. "mass-delete" and "many-sends" wait until the user accepts them.
+// - `waiting`: { id, path, ask }, local changes that must still go to the cloud and have no action in this plan. They wait
+//   for an answer (`ask`), for another action, or the caller left their action out with `is_left`.
 
 const MASS_DELETE_FILES = 200;
 const MASS_DELETE_SHARE_FROM = 10;
@@ -91,39 +93,16 @@ function same_bytes(entry, cloudHash) {
 }
 
 /**
- * Name one cloud action. The caller keeps the keys that the server refused, so they are not sent again
- * until something changes.
- */
-export function action_key(action) {
-	switch (action.do) {
-		case "save":
-			return "save " + action.id + " " + action.hash;
-		case "send-new":
-			return "send-new " + action.path + " " + action.hash;
-		case "send-folder":
-			return "send-folder " + action.path;
-		case "move":
-			return "move " + action.id + " " + action.parentId + "/" + action.name;
-		case "trash":
-			return "trash " + action.id;
-		default:
-			return null;
-	}
-}
-
-/**
- * - `twoWay`: also send local changes. `caseSensitive`: "a.md" and "A.md" are two files on this disk.
+ * - `twoWay`: also send local changes. Only for a folder that was empty before its first sync: without a base, sync
+ *   cannot tell a new file from one that was deleted long ago.
+ * - `caseSensitive`: "a.md" and "A.md" are two files on this disk.
  * - `conflict_name`: the name of a conflict copy, another one for each `attempt`. `park_name`: a free name.
  * - `rootLost`: the server says that the caller may not open the synced folder itself any more.
- * - `wasOneWay`: the first plans after a change to two-way. Local deletes and renames from the one-way time
- *   meant nothing, so undo them. Keep it until a plan has no actions while no file is busy or missing for the
- *   first time: until then a local delete is not in the plan yet.
- * - `firstSend`: the first two-way sync into a folder that already holds files.
  * - `lastDay`: { deletes, sends }, files of the last 24 hours. `confirmed`: asks that the user accepted.
- * - `fetched`: cloud bytes that were downloaded only to compare them. `refused`: keys of refused actions.
+ * - `fetched`: cloud bytes that were downloaded only to compare them.
  * - `inTrash`: the answers for "check-trash", by id. True only when the server said that the item is in the Trash or
  *   deleted for ever.
- * - `denied`: ids of items that the caller may not write. `unsure`: paths to leave alone.
+ * - `unsure`: paths to leave alone.
  * - `skippedFileIds`: file ids of the local entries with a skipped name. They are not in `local`.
  * - `is_left`: true for an action that already failed in this round. The plan must work without it. Actions that only
  *   change a row are never left.
@@ -131,9 +110,7 @@ export function action_key(action) {
 export function plan_sync(input) {
 	const { base, cloud, local, twoWay, conflict_name, park_name } = input;
 	const fetched = input.fetched ?? new Map();
-	const refused = input.refused ?? new Map();
 	const inTrash = input.inTrash ?? new Map();
-	const denied = input.denied ?? new Set();
 	const confirmed = new Set(input.confirmed ?? []);
 	const lastDay = input.lastDay ?? { deletes: 0, sends: 0 };
 	const is_left = input.is_left ?? (() => false);
@@ -145,8 +122,8 @@ export function plan_sync(input) {
 	const cloudActions = [];
 	const notes = [];
 	const asks = [];
-	// These wait for an answer when there are too many of them, and new items also on the first two-way sync. All
-	// other actions go on.
+	const waiting = [];
+	// These wait for an answer when there are too many of them. All other actions go on.
 	const saves = [];
 	const newItems = [];
 
@@ -214,13 +191,10 @@ export function plan_sync(input) {
 	function gone_as(id, isSkipped = false) {
 		const above = new Set();
 		let result;
-		let isRestricted = false;
 		for (let current = id; current !== null && !above.has(current); current = cloud.get(current).parentId) {
 			const item = cloud.get(current);
 			if (!item || (item.hidden && !isSkipped) || !["ready", "pending", "trash"].includes(item.state)) return "away";
-			isRestricted ||= item.restricted;
-			if (item.state === "trash") result = isRestricted ? "away" : "trash";
-			if (result === "away") return result;
+			if (item.state === "trash") result = "trash";
 			above.add(current);
 		}
 		return result;
@@ -435,16 +409,9 @@ export function plan_sync(input) {
 		let result;
 		if (!item || item.state === "away" || item.state === "locked" || item.hidden || clashing.has(id)) result = "away";
 		else if (parent === "away" || parent === "unclear") result = parent;
-		// A folder that is made again is open for everybody who can open its parent. So nothing from a
-		// restricted folder in the Trash may be sent again. A restore in the app keeps its list of people.
 		// The server marks the items inside a deleted folder a little later than the folder.
-		else if ((item.state === "trash" || parent === "trash") && item.restricted) result = "away";
-		else if (item.state === "trash" || parent === "trash") {
-			// Sync can make it again at its place here. The owner can have moved it into a restricted folder before the
-			// delete, and here more people could read it.
-			const opens = twoWay && at.has(id) && would_open(id, at.get(id).path);
-			result = opens ? "away" : "trash";
-		} else result = item.state;
+		else if (item.state === "trash" || parent === "trash") result = "trash";
+		else result = item.state;
 		standings.set(id, result);
 		return result;
 	}
@@ -452,9 +419,6 @@ export function plan_sync(input) {
 	// Files with the id of a lost file at another place: the user renamed that file and wrote a new one with its name, or
 	// put it over another file. Or it is a conflict copy, and the access was lost before the new version was here. These
 	// bytes must go too. Only the row of the lost file can tell, so the row stays until its copy is gone.
-	//
-	// The same for a file that went into a restricted folder. Its bytes would be sent as a new file or as the next version
-	// of an open file, and more people could read them.
 	const copyById = new Map();
 	for (const entry of local) {
 		if (entry.kind !== "file" || entry.fileId == null) continue;
@@ -464,11 +428,10 @@ export function plan_sync(input) {
 	const lostCopies = new Map();
 	const lostPaths = new Set();
 	for (const [id, row] of base) {
-		if (row.kind !== "file" || (standing(id) !== "away" && !twoWay)) continue;
+		if (row.kind !== "file" || standing(id) !== "away") continue;
 		if (leftAlone.has(id) && gone_as(id, true) !== "away") continue;
 		const copy = copyById.get(row.fileId) ?? copyById.get(row.writing?.fileId);
 		if (!copy || copy === at.get(id) || lostPaths.has(copy.path)) continue;
-		if (standing(id) !== "away" && !would_open(id, copy.path)) continue;
 		lostCopies.set(id, copy);
 		lostPaths.add(copy.path);
 		// A new folder around it must not go to the safety folder with this copy inside.
@@ -486,33 +449,13 @@ export function plan_sync(input) {
 			rowActions.push({ do: "settle", id: row.id, patch: { fileId: null } });
 	}
 
-	function sends(item) {
-		return twoWay && !item.readOnly && !denied.has(item.id);
-	}
-
-	function sends_place(item) {
-		return sends(item) && !input.wasOneWay;
-	}
+	const sends = (item) => twoWay && !item.readOnly;
 
 	function is_inside_cloud(id, folderId) {
 		for (let current = id; current != null; current = cloud.get(current)?.parentId) {
 			if (current === folderId) return true;
 		}
 		return false;
-	}
-
-	// The owner moved the item into a restricted folder. True when a new file at this path would be outside of it, where
-	// more people can read it.
-	function would_open(id, path) {
-		const above = new Set();
-		let area = id;
-		while (area != null && !above.has(area) && !cloud.get(area)?.restricted) {
-			above.add(area);
-			area = cloud.get(area)?.parentId;
-		}
-		if (!cloud.get(area)?.restricted) return false;
-		const { parentId } = place_here({ path });
-		return !is_inside_cloud(parentId, area);
 	}
 
 	// Places.
@@ -558,7 +501,7 @@ export function plan_sync(input) {
 		const { parked, aside } = row.localPlace ?? {};
 		if (!same_place(row, item) || parked || aside || isOurMove) return { go: "rename" };
 		if (parentId === item.parentId && fold(name) === fold(item.name)) return { go: "stay" };
-		if (!sends_place(item)) return { go: "rename" };
+		if (!sends(item)) return { go: "rename" };
 
 		// Remember a place that the cloud refuses, so that the item is found here also after a program replaced the file.
 		const keep = (place, note) =>
@@ -579,8 +522,7 @@ export function plan_sync(input) {
 		const taken = other !== undefined && other !== id;
 		if (taken && !gives_name(other)) return { go: "rename" };
 		const action = { do: "move", id, path, parentId, name, fileId: at.get(id).fileId };
-		const note = at.get(id).badName ?? (refused.has(action_key(action)) ? "refused" : undefined);
-		if (note) return keep({ parentId, name }, note);
+		if (at.get(id).badName) return keep({ parentId, name }, at.get(id).badName);
 		return taken ? { go: "wait" } : { go: "move", action };
 	}
 
@@ -616,7 +558,7 @@ export function plan_sync(input) {
 	}
 
 	// What to do with a visible item that is not on the disk: "again" (write it), "trash" (the user
-	// deleted it here), "refused", or "wait".
+	// deleted it here), or "wait".
 	const missingWishes = new Map();
 	function missing_wish(id) {
 		const known = missingWishes.get(id);
@@ -632,10 +574,7 @@ export function plan_sync(input) {
 		const item = cloud.get(id);
 		if (held.has(id)) return "wait";
 		if (!row?.here || comes_back(row) || cutOff.has(id)) return "again";
-		if (!sends_place(item) || item.version !== row.version) return "again";
-		// After "delete, then Undo" the folder would come back as an open one. Delete it in the app.
-		if (item.restricted) return "again";
-		if (refused.has(action_key({ do: "trash", id }))) return "refused";
+		if (!sends(item) || item.version !== row.version) return "again";
 		if (item.kind === "file") return "trash";
 
 		// Delete a folder only when everything inside is known, unchanged and deleted here too.
@@ -648,17 +587,13 @@ export function plan_sync(input) {
 			else if (standing(child.id) !== "ready") next = "again";
 			else if (!at.has(child.id)) next = missing_wish(child.id);
 			else if (["move", "wait"].includes(place_wish(child.id).go)) next = "wait";
-			if (next === "again" || next === "refused") return "again";
+			if (next === "again") return "again";
 			if (next === "wait") wish = "wait";
 		}
 		return wish;
 	}
 
-	function can_send(entry) {
-		if (entry.badName || entry.problem) return false;
-		const kind = entry.kind === "folder" ? "send-folder" : "send-new";
-		return !refused.has(action_key({ do: kind, path: entry.path, hash: entry.hash }));
-	}
+	const can_send = (entry) => !entry.badName && !entry.problem;
 
 	// Can something inside this local folder reach the cloud, now or after other actions?
 	const reachable = new Map();
@@ -941,6 +876,7 @@ export function plan_sync(input) {
 
 		const wish = place_wish(id);
 		if (wish.note) notes.push({ why: wish.note, id, path });
+		if (wish.go === "wait") waiting.push({ id, path });
 		if (wish.go === "settle") {
 			const { parentId, name } = item;
 			rowActions.push({ do: "settle", id, patch: { parentId, name, localPlace: null, leaving: false } });
@@ -1018,9 +954,9 @@ export function plan_sync(input) {
 					version: row.version,
 				};
 				if (!sends(item)) {
-					notes.push({ why: item.readOnly ? "read-only" : denied.has(id) ? "refused" : "changed-here", id, path });
-				} else if (entry.problem || refused.has(action_key(action))) {
-					notes.push({ why: entry.problem ?? "refused", id, path });
+					notes.push({ why: item.readOnly ? "read-only" : "changed-here", id, path });
+				} else if (entry.problem) {
+					notes.push({ why: entry.problem, id, path });
 				} else {
 					saves.push(action);
 					continue;
@@ -1042,8 +978,8 @@ export function plan_sync(input) {
 
 	// Cloud items that are not on the disk.
 
-	const trashes = [];
-	let trashedFiles = 0;
+	const trashes = new Map();
+	const trashedFiles = [];
 	for (const [id, item] of cloud) {
 		const old = base.get(id);
 		if (old?.skipped) {
@@ -1063,19 +999,18 @@ export function plan_sync(input) {
 		}
 
 		const wish = missing_wish(id);
-		if (wish === "wait") continue;
-		if (wish === "refused") {
-			notes.push({ why: "refused", id });
+		if (wish === "wait") {
+			waiting.push({ id });
 			continue;
 		}
 		if (wish === "trash") {
-			if (item.kind === "file") trashedFiles++;
+			if (item.kind === "file") trashedFiles.push(id);
 			const parentWish = item.parentId === null || at.has(item.parentId) ? null : missing_wish(item.parentId);
 			// One call for the whole folder, so that the Trash has one entry.
 			if (parentWish !== "trash" && parentWish !== "wait") {
 				const path = expected.get(id);
 				const there = (path !== undefined && entry_at(path)?.fileId) || null;
-				trashes.push({ do: "trash", id, kind: item.kind, version: item.version, path, there });
+				trashes.set(id, { do: "trash", id, kind: item.kind, version: item.version, path, there, files: 0 });
 			}
 			continue;
 		}
@@ -1118,25 +1053,42 @@ export function plan_sync(input) {
 		}
 	}
 
+	// Count the files inside a folder for the one call of this folder.
+	for (const id of trashedFiles) {
+		let top = id;
+		while (top !== null && !trashes.has(top)) top = cloud.get(top).parentId;
+		if (top !== null) trashes.get(top).files++;
+	}
+
 	// A lost drive or a wrong command can look like many deletes. Count the whole day, because a tool can
 	// delete a few files in each round.
 	let knownFiles = lastDay.deletes;
 	for (const row of base.values()) if (row.kind === "file") knownFiles++;
-	const deletes = lastDay.deletes + trashedFiles;
+	const deletes = lastDay.deletes + trashedFiles.length;
 	const isMassDelete =
 		deletes > MASS_DELETE_FILES || (knownFiles >= MASS_DELETE_SHARE_FROM && deletes * 2 > knownFiles);
-	if (trashedFiles > 0 && isMassDelete && !confirmed.has("mass-delete"))
-		asks.push({ ask: "mass-delete", files: deletes });
-	else cloudActions.push(...trashes);
+	const isDeleteAsked = trashedFiles.length > 0 && isMassDelete && !confirmed.has("mass-delete");
+	if (isDeleteAsked) asks.push({ ask: "mass-delete", files: deletes });
+	for (const action of trashes.values()) {
+		if (isDeleteAsked) waiting.push({ id: action.id, ask: "mass-delete" });
+		else cloudActions.push(action);
+	}
 
 	// Entries that exist only here.
 
+	// Count the files inside new folders too. Otherwise sync makes the folder first, and asks about its files after that.
+	let newFiles = 0;
 	for (const entry of local) {
 		if (owner.has(entry.path) || entry_held(entry) || lostPaths.has(entry.path)) continue;
 		const { path } = entry;
 		const parentId = folder_id(path);
 		if (parentId === undefined) {
-			if (!can_reach_cloud(parent_of(path))) notes.push({ why: "only-here", path });
+			if (!can_reach_cloud(parent_of(path))) {
+				notes.push({ why: "only-here", path });
+				continue;
+			}
+			waiting.push({ path });
+			if (entry.kind === "file" && can_send(entry)) newFiles++;
 			continue;
 		}
 		if (held.has(parentId)) continue;
@@ -1157,27 +1109,31 @@ export function plan_sync(input) {
 			// A file that is new on both sides is handled with the cloud item above.
 			if (standing(other) !== "ready" || at.has(other)) notes.push({ why: "name-taken", path });
 		} else if (!can_send(entry)) {
-			notes.push({ why: entry.badName ?? entry.problem ?? "refused", path });
+			notes.push({ why: entry.badName ?? entry.problem, path });
 		} else {
 			const place = { path, parentId, name: name_of(path), fileId: entry.fileId };
-			if (entry.kind === "folder") newItems.push({ do: "send-folder", ...place });
-			else newItems.push({ do: "send-new", ...place, hash: entry.hash });
+			if (entry.kind === "folder") {
+				newItems.push({ do: "send-folder", ...place });
+				continue;
+			}
+			newItems.push({ do: "send-new", ...place, hash: entry.hash });
+			newFiles++;
 		}
 	}
 
-	// Without a base, sync cannot tell a new file from one that was deleted or locked long ago.
-	const newFiles = newItems.filter((action) => action.do === "send-new").length;
-	const isFirst = Boolean(input.firstSend) && newItems.length > 0 && !confirmed.has("first-send");
 	const sentFiles = lastDay.sends + saves.length + newFiles;
 	const isMany = saves.length + newFiles > 0 && sentFiles > MANY_SENDS_FILES && !confirmed.has("many-sends");
-	if (isFirst) asks.push({ ask: "first-send", files: newFiles });
 	if (isMany) asks.push({ ask: "many-sends", files: sentFiles });
-	if (!isMany) cloudActions.push(...saves);
-	if (!isMany && !isFirst) cloudActions.push(...newItems);
+	for (const action of [...saves, ...newItems]) {
+		if (isMany) waiting.push({ id: action.id, path: action.path, ask: "many-sends" });
+		else cloudActions.push(action);
+	}
 
 	// Take out the actions that already failed in this round, before the rest is put in order. A folder that cannot get
 	// its new name keeps its old path, so the paths below it are right. And files that change their names with each
 	// other must not wait for a file that has nothing to do with them.
+	const sending = cloudActions.filter((action) => !is_left(action));
+	for (const { id, path } of cloudActions.filter(is_left)) waiting.push({ id, path });
 	let going = diskActions.filter((action) => !is_left(action));
 	// Ask before anything else: a file whose access is lost must not wait for the downloads.
 	const hasQuestion = going.some((action) => action.do === "check-trash");
@@ -1201,7 +1157,8 @@ export function plan_sync(input) {
 		if (!is_left(next)) going.push(next);
 	}
 
-	const has_failed = (id) => is_left({ do: "park", id });
+	const waitingIds = new Set(waiting.map(({ id }) => id));
+	const has_failed = (id) => is_left({ do: "park", id }) || waitingIds.has(id);
 
 	// True when the item waits for something on hold: at its wanted path, or for a folder that it goes into and that is
 	// not here yet. When it is parked then, it keeps the parked name.
@@ -1218,7 +1175,7 @@ export function plan_sync(input) {
 	}
 
 	// Name each item that waits for a stuck one. Otherwise nobody could see why it does not change. The caller names the
-	// ones that failed.
+	// ones that failed, and the ones in `waiting`.
 	const noted = new Set(notes.map((note) => note.id));
 	for (const id of new Set([...wantedBy.values(), ...stuck, ...homeless])) {
 		if (!noted.has(id) && !has_failed(id) && is_stuck(id)) notes.push({ why: "waiting", id, path: at.get(id)?.path });
@@ -1231,7 +1188,7 @@ export function plan_sync(input) {
 
 	// Items that want each other's paths in a circle: give one of them a free name for a moment. Do it
 	// only when nothing else can run, because any other action can open the circle.
-	if (rowActions.length + going.length + cloudActions.length === 0) {
+	if (rowActions.length + going.length + sending.length === 0) {
 		const parked = new Set();
 		for (const [there, wants] of wantedBy) {
 			// An item can want the path of the folder that it is in. Then this item goes out first.
@@ -1254,7 +1211,7 @@ export function plan_sync(input) {
 	// Do not change a row that this plan deletes.
 	const forgotten = new Set(rowActions.filter((action) => action.do === "forget").map((action) => action.id));
 	const kept = rowActions.filter((action) => action.do !== "settle" || !forgotten.has(action.id));
-	return { actions: [...kept, ...without_old_paths(going, cloudActions)], notes, asks };
+	return { actions: [...kept, ...without_old_paths(going, sending)], notes, asks, waiting };
 }
 
 function leaves(action) {
@@ -1424,7 +1381,6 @@ export function after_action(action, done, base, cloud) {
 					state: "ready",
 					version,
 					readOnly: false,
-					restricted: false,
 					hidden: null,
 				}),
 			];

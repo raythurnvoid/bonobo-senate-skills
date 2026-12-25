@@ -43,19 +43,27 @@ export function local_failure(error) {
 }
 
 /**
- * Load one file from storage. `idleMs`: stop when nothing comes for this long. The error then has it as `waitedMs`.
+ * Check a link to storage and return it as a URL. No message has the link: it is a secret.
  */
-export async function transfer(origin, target, item, store, idleMs = 90_000) {
+export function storage_url(origin, link) {
 	let url;
 	try {
-		url = new URL(target.url);
+		url = new URL(link);
 	} catch {
-		throw failure("sign", "invalid_response", "Invalid download link.");
+		throw failure("sign", "invalid_response", "Invalid storage link.");
 	}
 	const localTest = new URL(origin).protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
 	if (url.username || url.password || (url.protocol !== "https:" && !(localTest && url.protocol === "http:"))) {
-		throw failure("sign", "invalid_response", "Unsafe download link.");
+		throw failure("sign", "invalid_response", "Unsafe storage link.");
 	}
+	return url;
+}
+
+/**
+ * Load one file from storage. `idleMs`: stop when nothing comes for this long. The error then has it as `waitedMs`.
+ */
+export async function transfer(origin, target, item, store, idleMs = 90_000) {
+	const url = storage_url(origin, target.url);
 	if (target.expiresAt <= Date.now()) throw failure("storage GET", "expired", "The download link expired.");
 
 	// Stop a stalled connection while allowing a large file to take as long as it needs.
@@ -165,10 +173,10 @@ export function open_source({ origin, source, post, record, report }) {
 		return stat.item.nodeId;
 	}
 
-	async function identify_key() {
+	async function identify_key(scopes = ["files:list", "files:download"]) {
 		const key = await request("auth/verify");
-		if (!key?.scopes?.includes("files:list") || !key.scopes.includes("files:download")) {
-			throw failure("auth/verify", "missing_scope", "This key needs the scopes files:list and files:download.", 403);
+		if (!scopes.every((scope) => key?.scopes?.includes(scope))) {
+			throw failure("auth/verify", "missing_scope", "This key needs the scopes " + scopes.join(", ") + ".", 403);
 		}
 		if (
 			![key.organizationId, key.workspaceId, key.sponsorUserId].every((id) => typeof id === "string" && id) ||

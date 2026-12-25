@@ -35,6 +35,13 @@ const TEXT_MAX_BYTES = 900_000;
 const TEXT_NAME = /\.(?:md|txt|log|html?|jsonc?|ya?ml|toml|ini|csv|tsv|css|[cm]?js|jsx|tsx?|sh|sql)$/iu;
 
 /**
+ * True when a new file with this name goes to the cloud as text, and not as an upload.
+ */
+export function is_text_name(name) {
+	return TEXT_NAME.test(name);
+}
+
+/**
  * Names that sync skips in both directions. Each `*` stands for any text. On Windows a cloud file
  * `claude.md` is `CLAUDE.md`, and an agent would then read it as its instructions.
  */
@@ -414,7 +421,7 @@ async function retry(place, work, limitMs = BUSY_WAIT_MS) {
 	}
 }
 
-function changed(file) {
+export function changed(file) {
 	return problem("changed", "The local folder changed since the plan: " + file);
 }
 
@@ -540,6 +547,28 @@ async function check(place, relative, { kind, expect, fileId, folderFileId }) {
 	if (fileId !== null && file_id(entry) !== fileId) throw changed(relative);
 	if (kind === "file" && (await retry(place, () => hash_file(full))) !== expect) throw changed(relative);
 	return full;
+}
+
+/**
+ * The id of the file or folder that is at this path now. Null when there is none of this kind.
+ */
+export function file_id_at(place, relative, kind) {
+	const entry = big_stat(path.join(place.root, relative));
+	const isKind = kind === "folder" ? entry?.isDirectory() : entry?.isFile();
+	return isKind ? file_id(entry) : null;
+}
+
+/**
+ * Open a file that goes to the cloud. It must have the bytes that the plan saw. When it changes later, reading the
+ * answer fails, so no half of a newer version can go out.
+ */
+export async function open_to_send(place, { path: relative, hash, fileId }) {
+	if (file_id_at(place, relative, "file") === null) throw changed(relative);
+	// Open it before the check. A change between the two makes the check fail. This function of Node needs the `\\?\` in
+	// front of a long Windows path.
+	const blob = await fs.openAsBlob(path.toNamespacedPath(path.join(place.root, relative)));
+	await check(place, relative, { kind: "file", expect: hash, fileId, folderFileId: null });
+	return blob;
 }
 
 /**

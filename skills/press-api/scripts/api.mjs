@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.12.0";
+const VERSION = "1.13.0";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -39,16 +39,36 @@ Files:
   download <folder> --to <dir> [--resume]
                                   Copy the folder contents. Keep existing local files and record failures.
   download-status --to <dir>      Show the last download checkpoint. Works offline.
-  sync <folder> --to <dir> [--exclude <name>]... [--device <name>]
+  sync <folder> --to <dir> [--two-way] [--yes] [--exclude <name>]... [--device <name>]
                                   Make the local folder equal to the workspace folder, once. Run it again for new
-                                  changes. Nothing is sent. It never overwrites a local edit: that file gets a
-                                  conflict name with --device in it, or goes to <dir>.bonobo-sync/safety.
+                                  changes. Nothing is sent, except with --two-way. It never overwrites a local edit:
+                                  that file gets a conflict name with --device in it, or goes to
+                                  <dir>.bonobo-sync/safety.
                                   --exclude skips a name, for example *.log. Both options are remembered. New
                                   --exclude names replace the old ones, and --exclude "" clears them.
                                   When you cannot open the workspace folder any more, sync only says so. If that is
                                   still so 15 minutes later, the next sync deletes the unchanged copies. Files that
                                   you changed or made go to <dir>.bonobo-sync/safety. Files with an --exclude
                                   name stay.
+                                  --two-way also sends your new files, edits, renames, moves and deletes. A delete
+                                  goes to the Trash. Give it at the first sync, into an empty folder. It stays on for
+                                  this folder, and a one-way folder never becomes two-way. It needs a personal key with
+                                  files:write, and a workspace of your personal organization.
+                                  It sends only while no other person can open the workspace. One public link, one
+                                  restricted folder, or one folder that is shared on its own, also with a plugin, stops
+                                  all sends. Then the report says why, downloads go on, and your changes wait in <dir>.
+                                  A restricted folder in the Trash also stops sending. Restore it and open it for
+                                  everyone, or delete it for ever. Restoring is safer: nobody can undo a delete for ever.
+                                  Plugins and service accounts can still read what you send. For example, a plugin gets
+                                  a folder while an upload into it runs: it can read that file. Or you delete a
+                                  restricted folder for ever while a changed copy of its file still waits here: the
+                                  copy can go into an open folder, and a plugin with the whole workspace can read it.
+                                  Not sent: a change of a PDF, an image or another file that is not text, an empty file,
+                                  and a name that the workspace does not take. New files that are not text need a plan
+                                  with uploads. The report names each one.
+                                  Sync asks first when you deleted more than 200 files in 24 hours, or more than half of
+                                  10 or more files, and when it would send more than 100 files in 24 hours. --yes
+                                  accepts what the last sync asked.
   write <path> --from <file | -> [--if-revision <revision>] [--folder-id <node id>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>... [--folder-id <node id>]
@@ -167,6 +187,10 @@ const CONTENT_TYPES = {
 	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
+
+function content_type(name) {
+	return CONTENT_TYPES[path.extname(name).toLowerCase()] ?? "application/octet-stream";
+}
 
 class UsageError extends Error {}
 
@@ -892,7 +916,7 @@ async function command_upload(args) {
 			const item = {
 				local,
 				path: `${remoteRoot}/${relative}`,
-				contentType: CONTENT_TYPES[path.extname(local).toLowerCase()] ?? "application/octet-stream",
+				contentType: content_type(local),
 				size,
 			};
 			if (size === 0) {
@@ -1064,10 +1088,18 @@ async function command_sync(args) {
 	const { values, positionals } = parseArgs({
 		args,
 		allowPositionals: true,
-		options: { to: { type: "string" }, exclude: { type: "string", multiple: true }, device: { type: "string" } },
+		options: {
+			to: { type: "string" },
+			"two-way": { type: "boolean", default: false },
+			yes: { type: "boolean", default: false },
+			exclude: { type: "string", multiple: true },
+			device: { type: "string" },
+		},
 	});
 	if (positionals.length !== 1 || !values.to) {
-		throw new UsageError("Use sync <folder> --to <directory> [--exclude <name>]... [--device <name>].");
+		throw new UsageError(
+			"Use sync <folder> --to <directory> [--two-way] [--yes] [--exclude <name>]... [--device <name>].",
+		);
 	}
 	if (values.exclude?.some((name) => /[\\/]/u.test(name))) {
 		throw new UsageError("--exclude takes the name of a file or folder, not a path. Example: --exclude videos");
@@ -1082,8 +1114,11 @@ async function command_sync(args) {
 		// An empty name clears the remembered list.
 		exclude: values.exclude?.filter(Boolean),
 		device: values.device,
+		twoWay: values["two-way"],
+		yes: values.yes,
 		origin: credentials.origin,
 		post: (route, body) => post(credentials, route, body, AbortSignal.timeout(90_000)),
+		content_type,
 	});
 	print_json(result.report);
 	return result.exitCode;

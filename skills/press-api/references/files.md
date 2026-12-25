@@ -66,7 +66,6 @@ When it refuses, nothing is changed. The answer is 409 `shared` with a `reason`:
 - A plugin or a service account with access to the **whole** workspace does not count: you gave it this right.
 - A share or link that is made later shows the file as it is at that moment. This is also true for a file whose upload is still running.
 
-
 ## Read (`files/read`)
 
 Read the saved bytes of a text or binary file, one page at a time. The CLI `read <path> [--to <file>]` follows every page for you.
