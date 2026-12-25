@@ -125,7 +125,8 @@ Say for each path whether something is there. The CLI is `stat <path>... [--expe
 
 - Body: `{ paths }`, 1 to 100 absolute paths, not `/`.
 - Success: `{ items: [{ path, status, item? }] }`, in the order sent.
-  - `found` comes with `item`, the same shape as a `list` item without `parentNodeId`. A locked item in a readable folder is `found` with `locked: true`.
+  - `found` comes with `item`, the same shape as a `list` item without `parentNodeId`, plus `revision` and `editableText`. A locked item in a readable folder is `found` with `locked: true`.
+  - `revision` is the value for `expectedRevision` in `write` and `write-many`. `editableText` is `false` for a stored file, such as an image: a `write` would move it to Trash and make a new file. Both are `null` for a folder and for a locked item.
   - `denied` is a path inside a locked folder. It answers the same whether the name exists or not.
   - `missing` means nothing is there.
 
