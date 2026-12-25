@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.10.1";
+const VERSION = "1.11.0";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -49,9 +49,14 @@ Files:
                                   still so 15 minutes later, the next sync deletes the unchanged copies. Files that
                                   you changed or made go to <dir>.bonobo-sync/safety. Files with an --exclude
                                   name stay.
-  write <path> --from <file | -> [--if-revision <revision>]
+  write <path> --from <file | -> [--if-revision <revision>] [--folder-id <node id>]
                                   Create a text file or replace its whole text. - reads stdin.
-  mkdir <path>...                 Create folders and the folders above them, like mkdir -p. All or nothing.
+  mkdir <path>... [--folder-id <node id>]
+                                  Create folders and the folders above them, like mkdir -p. All or nothing.
+                                  --folder-id is the nodeId of the folder directly above <path>. write and
+                                  mkdir then fail when that folder was renamed, moved or deleted, and do not
+                                  make a new open folder with the old name. Send it in a script that runs
+                                  again and again.
   readonly get|set|clear <path>  Read, set, or clear one item's local Read-only flag.
   rm <path>... [--wait] [--force] [--request-id <id>]
                                   Move files and folders to Trash, like rm -r. restore brings them back.
@@ -627,9 +632,18 @@ async function command_stat(args) {
 }
 
 async function command_mkdir(args) {
-	const { positionals } = parseArgs({ args, allowPositionals: true, options: {} });
+	const { values, positionals } = parseArgs({
+		args,
+		allowPositionals: true,
+		options: { "folder-id": { type: "string" } },
+	});
 	check_workspace_paths(positionals);
-	print_json(await post_json(load_credentials(), "files/mkdir", { paths: positionals }));
+	print_json(
+		await post_json(load_credentials(), "files/mkdir", {
+			paths: positionals,
+			...(values["folder-id"] !== undefined ? { expectedParentNodeId: values["folder-id"] } : {}),
+		}),
+	);
 }
 
 async function command_rm(args) {
@@ -1192,6 +1206,7 @@ async function command_change(kind, args) {
 			...(isEdit
 				? { "old-file": { type: "string" }, "new-file": { type: "string" } }
 				: { from: { type: "string" } }),
+			...(kind === "write" ? { "folder-id": { type: "string" } } : {}),
 			"if-revision": { type: "string" },
 		},
 	});
@@ -1206,6 +1221,7 @@ async function command_change(kind, args) {
 		...(isEdit
 			? { oldText: await read_utf8_text(values["old-file"]), newText: await read_utf8_text(values["new-file"]) }
 			: { content: await read_utf8_text(values.from) }),
+		...(values["folder-id"] !== undefined ? { expectedParentNodeId: values["folder-id"] } : {}),
 		...(values["if-revision"] !== undefined ? { expectedRevision: values["if-revision"] } : {}),
 	};
 

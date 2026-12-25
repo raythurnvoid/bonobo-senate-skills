@@ -26,6 +26,26 @@ Without the CLI it is the same: read with `files/read` and keep `X-File-Revision
 
 To create a file only when it is missing, send `overwrite: "fail"`: `call files/write '{"path":"/Notes/new.md","content":"# New\n","overwrite":"fail"}'`. Do not run `stat` and then a plain `write`: another writer can create the file in between, and your write replaces it. When the file is already there, the answer is 409 `file_exists`.
 
+## Save into the same folder again and again
+
+A save by path makes the folders that are missing. So think of a script that saves `/salaries/report.md` every night, and somebody renames, moves or deletes the folder `/salaries`. The next night the script makes a new folder `/salaries`, and it gets no error. If the old folder was restricted, the new one is not: it has the access of the folder above it. **People who could not open the old folder can read the new files.**
+
+For a script that saves again and again, send the id of the folder, or use a service account key that may write only in this folder.
+
+**The id of the folder:**
+
+1. Get the id once, when you set up the script: `stat /salaries` shows it as `nodeId`. Save it in the script.
+2. Send it with each save: `write /salaries/report.md --from report.md --folder-id <nodeId>`. In the API the field is `expectedParentNodeId`, in `files/write`, `files/mkdir`, and each file of `files/write-many` and `files/upload-urls`.
+3. When this folder is not at the path any more, the answer is 409 `stale_write`. That file is not saved, and no folder is made.
+4. Then look for the new path: `ls / --recursive --all` shows the `nodeId` of each folder you can see. Change the path in the script. If the id is not there, the folder may be in the Trash, or you cannot see it any more: ask the person who changed it. Do not just leave out the id: that makes the open folder.
+
+- It is the id of the folder **directly** above the file. For `/salaries/2026/report.md` it is the id of `/salaries/2026`. Make that folder first, with the id of `/salaries`: `mkdir /salaries/2026 --folder-id <id of /salaries>`. The answer has the `nodeId` of the new folder, also when it was there already.
+- Do not ask for the id by path before each save. After a rename, another folder can have the old path, and you get its id.
+- A file directly in `/` has no folder id. Leave the field out.
+- The CLI `upload` does not send ids. For a script that runs again and again, use `write` or the API routes.
+
+**The key of a service account:** make a service account, share only this folder with it, and make a key for it. After a rename, a save to the old path is refused with 403.
+
 ## Read (`files/read`)
 
 Read the saved bytes of a text or binary file, one page at a time. The CLI `read <path> [--to <file>]` follows every page for you.
@@ -90,13 +110,14 @@ Say for each path whether something is there. The CLI is `stat <path>... [--expe
 
 ## Write (`files/write`)
 
-Create or replace one editable text file. The CLI is `write <path> --from <file | -> [--if-revision <revision>]`.
+Create or replace one editable text file. The CLI is `write <path> --from <file | -> [--if-revision <revision>] [--folder-id <node id>]`.
 
-- Body: `{ path, content, overwrite?: "replace" | "fail", skipIfUnchanged?, nonCollaborative?, contentType?, expectedRevision? }`.
+- Body: `{ path, content, overwrite?: "replace" | "fail", skipIfUnchanged?, nonCollaborative?, contentType?, expectedRevision?, expectedParentNodeId? }`.
 - Success: `{ path, nodeId, contentType, revision, size, contentChanged, normalizations, usedEditorText }`, plus `unchanged: true` when nothing was saved. `revision` equals the `X-File-Revision` of the next read.
 - Empty text is refused. Use [`touch`](#empty-files-filestouch) for new empty files.
 - Save rule: the saved text is your text byte for byte, except that line endings become LF and a leading BOM is removed, like in the app's text editor. `normalizations` names each part of the rule that changed your text: `line_endings`, `bom_removed`, or `[]`. `contentChanged` is `true` when that list is not empty. A write always saves your own text, so `usedEditorText` is `false`. `skipIfUnchanged` compares the saved bytes, so a change in spacing or line breaks alone is saved.
 - `expectedRevision` makes the write conditional. The file must exist and still have that revision. A changed, moved, replaced, or deleted file returns 409 `file_changed`, and nothing is created. A matching revision while someone's typing is not saved yet (`X-File-Is-Latest: false`) returns 409 `file_not_latest`; read again later. It cannot be combined with `overwrite: "fail"`.
+- `expectedParentNodeId` is the node ID of the folder the file goes into. When that folder is not at the path any more, the write is refused with 409 `stale_write`. A wrong ID gets the same answer. Without it, a missing folder is made again: see [save into the same folder again and again](#save-into-the-same-folder-again-and-again).
 - Without `expectedRevision`, the server tries again by itself when someone types during the write, up to three times, then answers 409 `file_busy`.
 - A file the app marks for repair returns 409 `file_needs_repair`. A locked path is refused before any revision check.
 - Writes save directly. Filling an editable file keeps its node ID. Replacing a stored binary file moves the old node to Trash and creates a new one.
@@ -109,7 +130,7 @@ Create or replace one editable text file. The CLI is `write <path> --from <file 
 
 Write up to 20 editable text files in one request.
 
-- Body: `{ files: [{ path, content, overwrite?, nonCollaborative?, contentType?, expectedRevision? }], skipIfUnchanged? }`, at most 20 files and 8,000,000 request bytes.
+- Body: `{ files: [{ path, content, overwrite?, nonCollaborative?, contentType?, expectedRevision?, expectedParentNodeId? }], skipIfUnchanged? }`, at most 20 files and 8,000,000 request bytes.
 - Success: `{ written: [...], errors: [{ path, message, errorCode }] }`. Each written item has the same fields as a `write` answer.
 - The whole body is checked first. Then each file saves on its own: a failed file fails alone and is listed in `errors`. Each file follows the `write` rules.
 - A lost credential (401) or a bad item (400) in the middle can stop the batch after earlier writes finished. Check what was saved before you send it again.
@@ -141,10 +162,11 @@ Create up to eight empty editable files.
 
 Make folders, like `mkdir -p`.
 
-- Body: `{ paths }`, 1 to 20 canonical folder paths with no repeats.
+- Body: `{ paths, expectedParentNodeId? }`, 1 to 20 canonical folder paths with no repeats.
+- `expectedParentNodeId` is the node ID of the folder that every path goes directly into. When that folder is not at the path any more, the answer is 409 `stale_write`, also when a folder is at the path already.
 - It makes the missing folders above too. An existing folder answers `created: false`, also a locked one you can see in its folder.
 - Success: `{ items: [{ path, nodeId, created }] }`.
-- All or nothing: one refusal makes no folder and answers `{ message, errorCode, path }`: 403 `permission_denied`; 409 `file_exists` or `conflict` when a file is at the path or in the way, `read_only` for a Read-only folder, `move_busy` or `path_busy` while a Move or Trash job holds the path; 400 `invalid_input` for a bad path or a name or path limit, or `too_many_folders`.
+- All or nothing: one refusal makes no folder and answers `{ message, errorCode, path }`: 403 `permission_denied`; 409 `file_exists` or `conflict` when a file is at the path or in the way, `read_only` for a Read-only folder, `move_busy` or `path_busy` while a Move or Trash job holds the path, `stale_write` for the folder ID; 400 `invalid_input` for a bad path or a name or path limit, or `too_many_folders`.
 - Making folders needs no credits.
 
 ## Delete (`files/delete`)
@@ -233,7 +255,8 @@ Read a job that `delete`, `restore`, `move`, or `copy` started.
 
 Upload files of any type through signed URLs. On a PC, the helper CLI in [setup](setup.md) does these steps for local files and folders.
 
-- Body: `{ files: [{ path, contentType, size }], overwrite?, skipProcessing? }`, up to 20 files.
+- Body: `{ files: [{ path, contentType, size, expectedParentNodeId? }], overwrite?, skipProcessing? }`, up to 20 files.
+- `expectedParentNodeId` works like in `write`, but one wrong folder refuses the whole request: no file is made, and `path` names the file. The request makes the files, before you send the bytes. So when somebody renames the folder after it, the file goes along, and your PUT still fills it there.
 - Use the returned signed PUT URL and its required headers to send each complete file. Do not send the API key to that URL.
 - Wait for list status `ready`; API acceptance is not proof that the bytes arrived.
 - Uploads need a plan that supports them and available storage. Replacing a path changes its node ID. Editable text uploads convert unless processing is skipped.
