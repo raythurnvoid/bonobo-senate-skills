@@ -136,6 +136,6 @@ $body = @{ path = "/notes"; cursor = $null; limit = 100 } | ConvertTo-Json
 - 402: no credits left.
 - 403: the key lacks `files:write` (`permission_denied`), the folder is locked (`permission_denied`), or storage is full (`storage_full`).
 - 409 `read_only`: the folder or file is Read-only. Ask someone to turn Read-only off.
-- 409 `stale_write`, also in the `errors` of `files/write-many`: the folder of your `expectedParentNodeId` is not at this path any more. Nothing was saved there. Find its new path, then change the path in your script.
+- 409 `stale_write`, also in the `errors` of `files/write-many`: the folder of your `expectedParentNodeId` is not at this path any more. Nothing was saved there. Find its new path, then change the path in your script. Read `message` first: "The file changed during the write" means that another save came first, so send it again.
 - 409, or `errorCode: "file_exists"` in the `errors` of `files/write-many`: a file already exists and you sent `"overwrite": "fail"`.
 - 429: wait `retryAfterMs`, then send the same request again.

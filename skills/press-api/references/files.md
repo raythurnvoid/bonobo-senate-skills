@@ -36,13 +36,13 @@ For a script that saves again and again, send the id of the folder, or use a ser
 
 1. Get the id once, when you set up the script: `stat /salaries` shows it as `nodeId`. Save it in the script.
 2. Send it with each save: `write /salaries/report.md --from report.md --folder-id <nodeId>`. In the API the field is `expectedParentNodeId`, in `files/write`, `files/mkdir`, and each file of `files/write-many` and `files/upload-urls`.
-3. When this folder is not at the path any more, the answer is 409 `stale_write`. That file is not saved, and no folder is made.
+3. When this folder is not at the path any more, the answer is 409 `stale_write`. That file is not saved, and no folder is made. `files/write-many` answers 200 and lists the file in `errors`, so check `errors` too. `files/upload-urls` refuses the whole call.
 4. Then look for the new path: `ls / --recursive --all` shows the `nodeId` of each folder you can see. Change the path in the script. If the id is not there, the folder may be in the Trash, or you cannot see it any more: ask the person who changed it. Do not just leave out the id: that makes the open folder.
 
 - It is the id of the folder **directly** above the file. For `/salaries/2026/report.md` it is the id of `/salaries/2026`. Make that folder first, with the id of `/salaries`: `mkdir /salaries/2026 --folder-id <id of /salaries>`. The answer has the `nodeId` of the new folder, also when it was there already.
 - Do not ask for the id by path before each save. After a rename, another folder can have the old path, and you get its id.
 - A file directly in `/` has no folder id. Leave the field out.
-- The CLI `upload` does not send ids. For a script that runs again and again, use `write` or the API routes.
+- `upload`, `touch`, and `mv` or `cp` with `--parents` do not send ids. For a script that runs again and again, use `write` or the API routes, and leave out `--parents`: then a missing folder is refused.
 
 **The key of a service account:** make a service account, share only this folder with it, and make a key for it. After a rename, a save to the old path is refused with 403.
 
@@ -117,7 +117,7 @@ Create or replace one editable text file. The CLI is `write <path> --from <file 
 - Empty text is refused. Use [`touch`](#empty-files-filestouch) for new empty files.
 - Save rule: the saved text is your text byte for byte, except that line endings become LF and a leading BOM is removed, like in the app's text editor. `normalizations` names each part of the rule that changed your text: `line_endings`, `bom_removed`, or `[]`. `contentChanged` is `true` when that list is not empty. A write always saves your own text, so `usedEditorText` is `false`. `skipIfUnchanged` compares the saved bytes, so a change in spacing or line breaks alone is saved.
 - `expectedRevision` makes the write conditional. The file must exist and still have that revision. A changed, moved, replaced, or deleted file returns 409 `file_changed`, and nothing is created. A matching revision while someone's typing is not saved yet (`X-File-Is-Latest: false`) returns 409 `file_not_latest`; read again later. It cannot be combined with `overwrite: "fail"`.
-- `expectedParentNodeId` is the node ID of the folder the file goes into. When that folder is not at the path any more, the write is refused with 409 `stale_write`. A wrong ID gets the same answer. Without it, a missing folder is made again: see [save into the same folder again and again](#save-into-the-same-folder-again-and-again).
+- `expectedParentNodeId` is the node ID of the folder the file goes into. When that folder is not at the path any more, the write is refused with 409 `stale_write`. A wrong ID gets the same answer. With `overwrite: "fail"`, a file at the path answers `file_exists` first, also when the folder is another one. Without the ID, a missing folder is made again: see [save into the same folder again and again](#save-into-the-same-folder-again-and-again).
 - Without `expectedRevision`, the server tries again by itself when someone types during the write, up to three times, then answers 409 `file_busy`.
 - A file the app marks for repair returns 409 `file_needs_repair`. A locked path is refused before any revision check.
 - Writes save directly. Filling an editable file keeps its node ID. Replacing a stored binary file moves the old node to Trash and creates a new one.

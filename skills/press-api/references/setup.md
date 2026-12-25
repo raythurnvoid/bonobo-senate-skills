@@ -25,7 +25,7 @@ The script reads `T3_API_KEY` and `T3_API_ORIGIN` when `T3_API_KEY` is set. The 
 Do this only when the user asks for setup. No API route creates a key: only a signed-in user can, on the app's API keys page. Tell the user:
 
 1. Open the workspace in the app, then open **API keys** (`/w/<organization>/<workspace>/api-keys`).
-2. Create a personal key (not one bound to a service account) with only the scopes the task needs: `files:list` for `ls`, `stat`, `trash`, and `job`; `files:read` for `read` of text, `edit`, `append`, and `cp`; `files:write` for `write`, `edit`, `append`, `upload`, `mkdir`, `rm`, `restore`, `mv`, and `cp`; `files:download` for `read` of binary files, download URLs, and `cp`.
+2. Create a personal key (not one bound to a service account) with only the scopes the task needs: `files:list` for `ls`, `stat`, `trash`, and `job`; `files:read` for `read` of text, `edit`, `append`, and `cp`; `files:write` for `write`, `edit`, `append`, `upload`, `mkdir`, `rm`, `restore`, `mv`, and `cp`; `files:download` for `read` of binary files, download URLs, and `cp`. For a script that saves into one folder again and again, see [Files](files.md#save-into-the-same-folder-again-and-again).
 3. Copy the key. The page shows it only once.
 4. Copy the API origin from the "Use an API key" section of the same page (the `T3_API_ORIGIN` value). It is not the app website address.
 
@@ -69,7 +69,7 @@ node <skill folder>/scripts/api.mjs upload ./photos ./notes.md --to /Inbox
 
 In Git Bash on Windows, set `MSYS_NO_PATHCONV=1` first. Otherwise Git Bash turns `--to /Inbox` into a Windows path such as `C:/Program Files/Git/Inbox`, and the script refuses it. Then write local paths as `C:/...`, not `/c/...`.
 
-The script does not rename files. The server refuses a name that is not clean, for example one that starts with `_` or has a capital letter. Clean the names first, as [upload](upload.md) step 2 shows. A local folder keeps its own name under `--to`, like `cp -R`: `./photos/a.png` becomes `/Inbox/photos/a.png`. Missing folders are created. Run `--dry-run` first: it prints every target path, type, and size, and sends nothing.
+The script does not rename files. The server refuses a name that is not clean, for example one that starts with `_` or has a capital letter. Clean the names first, as [upload](upload.md) step 2 shows. A local folder keeps its own name under `--to`, like `cp -R`: `./photos/a.png` becomes `/Inbox/photos/a.png`. Missing folders are created. A script that runs again and again needs [more care](files.md#save-into-the-same-folder-again-and-again). Run `--dry-run` first: it prints every target path, type, and size, and sends nothing.
 
 Hidden files and folders (names that start with `.`, such as `.git` and `.env`) are skipped; the output counts them in `skippedHidden`. Add `--include-hidden` to send them. Symbolic links are never followed; they are listed in `skipped`.
 
