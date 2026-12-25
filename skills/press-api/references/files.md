@@ -46,6 +46,27 @@ For a script that saves again and again, send the id of the folder, or use a ser
 
 **The key of a service account:** make a service account, share only this folder with it, and make a key for it. After a rename, a save to the old path is refused with 403.
 
+## Save only while nobody else can open the workspace
+
+A sync or backup script does not see when somebody shares a folder or makes a public link. Then its next save can show a text to another person. To stop this, send `unsharedOnly: true` next to the other fields of the body, in `files/write-many`, `files/upload-urls`, `files/mkdir`, `files/move` and `files/delete`. The server then does the change only while no other person can open the workspace. It checks at the moment of the change.
+
+When it refuses, nothing is changed. The answer is 409 `shared` with a `reason`:
+
+| `reason` | Meaning | What to do |
+| --- | --- | --- |
+| `not_personal` | The workspace is not in your personal organization, so other people can be invited | Use a key from a workspace of your personal organization |
+| `public_link` | A file in the workspace has a public link | Turn the link off |
+| `restricted_folder` | The workspace has a restricted folder, maybe in the Trash | Open it to the workspace, or delete it permanently |
+| `shared_folder` | The item, or a folder above it, is shared on its own, for example with a service account or a plugin | Stop sharing it |
+
+- The answer never says which file or folder it is.
+- 409 `not_ready` or `move_busy`: an access change or a move is running in the workspace. Wait a few seconds and send it again.
+- `files/write-many` answers 200 and lists each refused file in `errors`, with its `reason`. `files/move` and `files/delete` list an item that is shared on its own in `refused`, with `errorCode: "shared"` and no `reason`. The other reasons refuse the whole request.
+- A big move or delete goes on in the background and checks again. When somebody shares the workspace before the move is saved, the job fails and `errorMessage` says why. A delete that already passed its check finishes.
+- A plugin or a service account with access to the **whole** workspace does not count: you gave it this right.
+- A share or link that is made later shows the file as it is at that moment. This is also true for a file whose upload is still running.
+
+
 ## Read (`files/read`)
 
 Read the saved bytes of a text or binary file, one page at a time. The CLI `read <path> [--to <file>]` follows every page for you.
@@ -130,8 +151,8 @@ Create or replace one editable text file. The CLI is `write <path> --from <file 
 
 Write up to 20 editable text files in one request.
 
-- Body: `{ files: [{ path, content, overwrite?, nonCollaborative?, contentType?, expectedRevision?, expectedParentNodeId? }], skipIfUnchanged? }`, at most 20 files and 8,000,000 request bytes.
-- Success: `{ written: [...], errors: [{ path, message, errorCode }] }`. Each written item has the same fields as a `write` answer.
+- Body: `{ files: [{ path, content, overwrite?, nonCollaborative?, contentType?, expectedRevision?, expectedParentNodeId? }], skipIfUnchanged?, unsharedOnly? }`, at most 20 files and 8,000,000 request bytes. For `unsharedOnly`, see [save only while nobody else can open the workspace](#save-only-while-nobody-else-can-open-the-workspace).
+- Success: `{ written: [...], errors: [{ path, message, errorCode, reason? }] }`. Each written item has the same fields as a `write` answer.
 - The whole body is checked first. Then each file saves on its own: a failed file fails alone and is listed in `errors`. Each file follows the `write` rules.
 - A lost credential (401) or a bad item (400) in the middle can stop the batch after earlier writes finished. Check what was saved before you send it again.
 
@@ -162,18 +183,18 @@ Create up to eight empty editable files.
 
 Make folders, like `mkdir -p`.
 
-- Body: `{ paths, expectedParentNodeId? }`, 1 to 20 canonical folder paths with no repeats.
+- Body: `{ paths, expectedParentNodeId?, unsharedOnly? }`, 1 to 20 canonical folder paths with no repeats.
 - `expectedParentNodeId` is the node ID of the folder that every path goes directly into. When that folder is not at the path any more, the answer is 409 `stale_write`, also when a folder is at the path already.
 - It makes the missing folders above too. An existing folder answers `created: false`, also a locked one you can see in its folder.
 - Success: `{ items: [{ path, nodeId, created }] }`.
-- All or nothing: one refusal makes no folder and answers `{ message, errorCode, path }`: 403 `permission_denied`; 409 `file_exists` or `conflict` when a file is at the path or in the way, `read_only` for a Read-only folder, `move_busy` or `path_busy` while a Move or Trash job holds the path, `stale_write` for the folder ID; 400 `invalid_input` for a bad path or a name or path limit, or `too_many_folders`.
+- All or nothing: one refusal makes no folder and answers `{ message, errorCode, path }`: 403 `permission_denied`; 409 `file_exists` or `conflict` when a file is at the path or in the way, `read_only` for a Read-only folder, `move_busy` or `path_busy` while a Move or Trash job holds the path, `stale_write` for the folder ID, `shared` or `not_ready` for `unsharedOnly`; 400 `invalid_input` for a bad path or a name or path limit, or `too_many_folders`.
 - Making folders needs no credits.
 
 ## Delete (`files/delete`)
 
 Move files and folders to Trash, like `rm -r` with several paths.
 
-- Body: `{ paths, requestId }`, 1 to 200 absolute paths with no repeats, not `/`. Split a longer list into several calls. `requestId` works like in `move`.
+- Body: `{ paths, requestId, unsharedOnly? }`, 1 to 200 absolute paths with no repeats, not `/`. Split a longer list into several calls. `requestId` works like in `move`.
 - A key bound to a service account deletes only what the account itself may change.
 - It moves what it can to Trash and refuses each bad path alone. `restore` and the app Trash bring items back.
 - Success: `{ jobId, isDone, refused: [{ path, message, errorCode }] }`. `refused` names missing paths (`not_found`), locked paths and paths inside a locked folder (`permission_denied`), and items the job refused, such as a read-only file inside a folder (`read_only`).
@@ -224,7 +245,7 @@ This section is for keys. A plugin run with `workspace.files.restore` can restor
 
 Move, rename, or copy, like `mv` and `cp -r`.
 
-- Body: `{ from, to, onConflict?, requestId }`. `from` is 1 to 100 absolute paths with no repeats, not `/`. `requestId` is 1 to 64 characters that you choose, new for each new request.
+- Body: `{ from, to, onConflict?, requestId }`. `move` also takes `unsharedOnly`. `from` is 1 to 100 absolute paths with no repeats, not `/`. `requestId` is 1 to 64 characters that you choose, new for each new request.
 - A key bound to a service account moves and copies only what the account itself may read and change. `copy` also needs `files:read` and `files:download`.
 - When `to` is an existing folder (or `/`), the `from` paths go inside it. Otherwise `from` must be one path, or the answer is 400. Then `to` is its new path, which is also how to rename. A `to` that ends with `/` must be an existing folder, like in `mv`: 409 otherwise. A `from` path that ends with `/` must be a folder: a file there is refused alone with `Not a folder`.
 - The folder above a new `to` path must exist: 409 otherwise. Make it with `mkdir` first. A file in the way is 409 too, a Read-only `to` or folder above is 409 `read_only`, and a locked `to` or folder above is 403. A new name must be clean, like in `write` and `upload-urls`: 400 says the name to use instead. The API never renames on its own.
@@ -255,7 +276,7 @@ Read a job that `delete`, `restore`, `move`, or `copy` started.
 
 Upload files of any type through signed URLs. On a PC, the helper CLI in [setup](setup.md) does these steps for local files and folders.
 
-- Body: `{ files: [{ path, contentType, size, expectedParentNodeId? }], overwrite?, skipProcessing? }`, up to 20 files.
+- Body: `{ files: [{ path, contentType, size, expectedParentNodeId? }], overwrite?, skipProcessing?, unsharedOnly? }`, up to 20 files.
 - `expectedParentNodeId` works like in `write`, but one wrong folder refuses the whole request: no file is made, and `path` names the file. The request makes the files, before you send the bytes. So when somebody renames the folder after it, the file goes along, and your PUT still fills it there.
 - Use the returned signed PUT URL and its required headers to send each complete file. Do not send the API key to that URL.
 - Wait for list status `ready`; API acceptance is not proof that the bytes arrived.
