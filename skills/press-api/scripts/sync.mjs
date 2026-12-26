@@ -337,7 +337,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		rootId = identity.rootId;
 		report.mode = isTwoWay ? "two-way" : "one-way";
 		if (isTwoWay && !rootLost) {
-			sender = open_sender({ origin, state, place, source, rootId, request, post, content_type });
+			sender = open_sender({ origin, state, place, source, rootId, request, post, content_type, sent_counts });
 		}
 	}
 
@@ -810,11 +810,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	const recent_sends = () => (state.about.get("sent") ?? []).filter(({ hour }) => hour > Date.now() - 24 * HOUR_MS);
 
-	function sent_change(action) {
-		const deletes = action.do === "trash" ? action.files : 0;
-		const sends = ["text", "upload"].includes(send_kind(action)) ? 1 : 0;
+	function sent_counts(sends, deletes, hours = recent_sends()) {
 		if (isAccepted || deletes + sends === 0) return [];
-		const hours = recent_sends();
 		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 		const now = hours.find((each) => each.hour === hour) ?? { hour, deletes: 0, sends: 0 };
 		const row = { hour, deletes: now.deletes + deletes, sends: now.sends + sends };
@@ -827,6 +824,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	async function send_all(actions) {
 		const { base, cloud } = state;
+		// Save all local moves together. An editor may replace a child while its parent moves first.
+		const moves = actions.filter((action) => action.do === "move");
+		state.save(moves.flatMap((action) => before_action(action, base, cloud)));
 		let isRight = true;
 		// Without an answer, the next call would wait in vain too.
 		let isAnswered = true;
@@ -838,7 +838,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				const where = action.path ?? cloud_path(action.id);
 				if (job) unfinished.set(action.id, job);
 				if (done) {
-					state.save([...sent_change(action), ...after_action(action, done, base, cloud)]);
+					const sends = ["text", "upload"].includes(send_kind(action)) ? 1 : 0;
+					state.save([...sent_counts(sends, 0), ...after_action(action, done, base, cloud)]);
 					sent++;
 					count_action(action);
 				} else if (error && ["changed", "busy"].includes(error.code)) {
@@ -975,11 +976,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)]);
 		report.waiting = waiting;
 		const messages = [];
-		for (const { kind, status, progress, errorMessage } of new Set(unfinished.values())) {
+		for (const { kind, status, progress, errorMessage, refused } of new Set(unfinished.values())) {
 			const name = kind === "delete" ? "Trash" : "Move";
 			const completed = progress?.completed ?? 0;
-			if (kind !== "delete" && completed) {
-				report.actions.move = (report.actions.move ?? 0) + completed;
+			if (completed) {
+				const action = kind === "delete" ? "trash" : "move";
+				report.actions[action] = (report.actions[action] ?? 0) + completed;
 				sent += completed;
 			}
 			if (status === "failed") messages.push(name + " failed.");
@@ -989,6 +991,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			else messages.push(name + " is still running in Bonobo Senate.");
 			if (progress?.total != null) messages.push(completed + " of " + progress.total + " items moved.");
 			if (errorMessage) messages.push(errorMessage);
+			for (const { message } of refused ?? []) {
+				if (message && !messages.includes(message)) messages.push(message);
+			}
 		}
 		for (const note of report.notes) {
 			if (note.why === "folder-not-empty") {
@@ -1015,9 +1020,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		for (const { ask, files } of asks) {
 			const what =
 				ask === "mass-delete"
-					? "You deleted " +
-						files +
-						" files here in 24 hours. They are still in the cloud. To put them in the Trash there too"
+					? "You deleted " + files + " files here in 24 hours. To put the remaining files in the cloud Trash"
 					: files + " files here are new or changed in 24 hours. The new ones are not sent yet. To send them";
 			messages.push(what + ", run the same command again with --yes.");
 		}

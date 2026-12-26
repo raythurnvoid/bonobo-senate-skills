@@ -1103,7 +1103,8 @@ export function plan_sync(input) {
 	// A lost drive or a wrong command can look like many deletes. Count the whole day, because a tool can
 	// delete a few files in each round.
 	let knownFiles = lastDay.deletes;
-	for (const row of base.values()) if (row.kind === "file") knownFiles++;
+	// A file already counted for a background delete can still have a row until the next sync.
+	for (const row of base.values()) if (row.kind === "file" && row.here && !row.leaving) knownFiles++;
 	const deletes = lastDay.deletes + trashedFiles.length;
 	const isMassDelete =
 		deletes > MASS_DELETE_FILES || (knownFiles >= MASS_DELETE_SHARE_FROM && deletes * 2 > knownFiles);

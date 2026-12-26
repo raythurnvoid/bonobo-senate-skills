@@ -87,7 +87,7 @@ function outcome_of({ errorCode: code = "unknown", reason }) {
  *
  * It saves the rows of `before_action` itself. For an action that did not run, the old rows are back at the end.
  */
-export function open_sender({ origin, state, place, source, rootId, request, post, content_type }) {
+export function open_sender({ origin, state, place, source, rootId, request, post, content_type, sent_counts }) {
 	const { base, cloud } = state;
 
 	/**
@@ -163,10 +163,28 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				rows.map((change) => ({ ...change, row: state[change.in].get(change.id) ?? null })),
 			);
 		}
+		// Count submitted files before Trash can outlive the client. A protected folder must be empty.
+		const files = actions.filter((action) => action.do === "trash" && action.kind === "file").length;
+		const previous = state.about.get("sent") ?? null;
+		if (files) changes.push(...sent_counts(0, files));
 		state.save(changes);
 		return (outcomes) => {
-			const over = actions.filter((action) => !outcomes.get(action)?.done && !outcomes.get(action)?.lost);
-			state.save(over.flatMap((action) => old.get(action)));
+			const undo = [];
+			let counted = 0;
+			for (const action of actions) {
+				const { done, lost, job } = outcomes.get(action) ?? {};
+				// Keep the leaving marker when someone could have restored this item.
+				if (job && (RUNNING.includes(job.status) || job.progress?.completed)) {
+					// A partial job can include folders. Count at most the files we submitted.
+					counted = RUNNING.includes(job.status) ? files : Math.min(files, job.progress.completed);
+				} else if (!done && !lost) undo.push(...old.get(action));
+				else if (action.kind === "file") counted++;
+			}
+			if (counted < files) {
+				if (counted) undo.push(...sent_counts(0, counted, previous ?? []));
+				else undo.push({ in: "about", id: "sent", row: previous });
+			}
+			state.save(undo);
 			return outcomes;
 		};
 	}
@@ -404,10 +422,9 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 	}
 
 	/**
-	 * Only Trash checks the paths again. A Move can finish in the background. Its count alone
-	 * cannot tell which items moved, and somebody else can change the paths at any time.
+	 * Someone may already have restored or renamed an item. Only the job knows what ran.
 	 */
-	async function finish_job({ jobId, refused = [] }, paths, outcomes, look_done) {
+	async function finish_job({ jobId, refused = [] }, paths, outcomes) {
 		let job = null;
 		// A replay can say isDone even for a failed job.
 		for (let waited = 0; jobId; waited += 1000) {
@@ -416,7 +433,6 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			await sleep(1000);
 		}
 		const incomplete = job && job.status !== "succeeded";
-		const isDone = look_done && (!incomplete || job.status === "partial") ? await look_done() : null;
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
 			if (error) {
@@ -424,7 +440,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				const outcome = isRefused ? { refused: error.errorCode } : outcome_of(error);
 				if (incomplete) outcome.job = job;
 				outcomes.set(action, outcome);
-			} else if (isDone ? isDone(action) : job?.status === "succeeded") outcomes.set(action, { done: {} });
+			} else if (job?.status === "succeeded") outcomes.set(action, { done: {} });
 			else if (incomplete) outcomes.set(action, { job });
 			else if (action.do === "move") outcomes.set(action, { lost: true });
 			else outcomes.set(action, { again: true });
@@ -472,7 +488,6 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			parentNodeId: folder === "/" ? "root" : (parentId ?? rootId),
 			kind: into ? "into" : "rename",
 		};
-		state.save([...paths.keys()].flatMap((action) => before_action(action, base, cloud)));
 		const result = await change("files/move", { from, to, moveIntent, onConflict: "error", requestId: randomUUID() });
 		if (result?.json?.errorCode === "conflict") {
 			for (const action of paths.keys()) outcomes.set(action, { refused: "conflict" });
@@ -529,12 +544,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			return end(outcomes);
 		}
 		if (!result?.ok) return end(refuse(outcomes, paths, result));
-		return end(
-			await finish_job(result.json, paths, outcomes, async () => {
-				const after = await look([...paths.values()]);
-				return (action) => after.get(paths.get(action))?.nodeId !== action.id;
-			}),
-		);
+		return end(await finish_job(result.json, paths, outcomes));
 	}
 
 	const senders = { text: send_texts, upload: send_uploads, "send-folder": send_folders, move, trash };

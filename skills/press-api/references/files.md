@@ -202,7 +202,8 @@ Move files and folders to Trash, like `rm -r` with several paths.
 - A key bound to a service account deletes only what the account itself may change.
 - Ordinary requests move what they can and refuse each bad path alone. A protected request with a missing, locked or shared target starts no job. Later refusals can leave a job partly done. `restore` and the app Trash bring items back.
 - Success: `{ jobId, isDone, refused: [{ path, message, errorCode }] }`. `refused` names missing paths (`not_found`), locked paths and paths inside a locked folder (`permission_denied`), and items the job refused, such as a read-only file inside a folder (`read_only`).
-- A delete that moved something to Trash always has a `jobId`. A big folder goes on in the background: `isDone: false`. `jobId` is `null` only when every path was refused.
+- A `null` `jobId` means nothing ran. A protected request can stop the whole group even when `refused` names only one path. A large job continues in the background when `isDone` is `false`.
+- Use the job status and its completed count. A refusal can have a new path or no path. A file can be restored while you wait. A later path check cannot tell you what this job did. Never repeat a delete just because the item is back.
 - Send the same `requestId` and body again after a lost answer: you get the same `jobId` and the same `refused` back for 7 days after the job ends, and nothing new is deleted, even if a new item took the path since. The same `requestId` with another body is 409. Only requests that start no job save nothing and run again on retry. A protected job can refuse every folder and still return a job ID.
 - Read `jobs/get` for the final result, even when a retry says `isDone: true`. The first answer may not include later failures. The helper's `rm --wait` reads it and exits 1 for a failed job or any refused item.
 - 429 means too many changes in a row; wait `retryAfterMs`.
