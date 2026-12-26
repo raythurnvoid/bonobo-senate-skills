@@ -464,12 +464,12 @@ export function plan_sync(input) {
 		for (const row of missing) {
 			const { id } = row;
 			if (at.has(id)) continue;
-			if (cutOff.has((row.localPlace ?? row).parentId)) {
+			if (cutOff.has((row.localPlace ?? row).parentId) || (row.kind === "folder" && comes_back(row))) {
 				cutOff.add(id);
 				// A skipped or pending child misses the normal restore below. Remember its absence now.
 				if (held.has(id) || standing(id) !== "ready") rowActions.push({ do: "settle", id, patch: notHere });
 			}
-			if (cutOff.has(id) || held.has(id) || !named.has(id) || standing(id) !== "ready" || comes_back(row)) continue;
+			if (cutOff.has(id) || held.has(id) || !named.has(id) || standing(id) !== "ready") continue;
 			cutOff.add(id);
 			notes.push({ why: "folder-not-empty", id, path: expected.get(id) });
 		}

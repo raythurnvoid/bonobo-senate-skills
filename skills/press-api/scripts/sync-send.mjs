@@ -417,8 +417,9 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		const isDone = await look_done();
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
-			if (action.do === "trash" && error) outcomes.set(action, { refused: error.errorCode });
-			else if (isDone(action)) outcomes.set(action, { done: {} });
+			if (error && (action.do === "trash" || ["not_found", "conflict"].includes(error.errorCode))) {
+				outcomes.set(action, { refused: error.errorCode });
+			} else if (isDone(action)) outcomes.set(action, { done: {} });
 			else if (RUNNING.includes(job?.status)) outcomes.set(action, { lost: true });
 			else outcomes.set(action, error ? outcome_of(error) : { again: true });
 		}
@@ -449,13 +450,24 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 
 		// Items that keep their names go into the folder together. An item with a new name goes alone.
 		const [first] = paths.keys();
-		const to = cloud.get(first.id).name === first.name ? folder : new_path(first);
+		const into = cloud.get(first.id).name === first.name;
+		const to = into ? folder : new_path(first);
 		const from = [...paths.values()];
-		const result = await change("files/move", { from, to, onConflict: "error", requestId: randomUUID() });
+		const moveIntent = {
+			sourceNodeIds: [...paths.keys()].map((action) => action.id),
+			parentNodeId: folder === "/" ? "root" : (parentId ?? rootId),
+			kind: into ? "into" : "rename",
+		};
+		const result = await change("files/move", { from, to, moveIntent, onConflict: "error", requestId: randomUUID() });
+		if (result?.json?.errorCode === "conflict") {
+			for (const action of paths.keys()) outcomes.set(action, { refused: "conflict" });
+			return outcomes;
+		}
 		if (!result?.ok) return refuse(outcomes, paths, result);
 		return finish_job(result.json, paths, outcomes, async () => {
-			const after = await look([...paths.keys()].map(new_path));
-			return (action) => after.get(new_path(action))?.nodeId === action.id;
+			const after = await look([...paths.keys()].map(new_path).concat(folder === "/" ? [] : [folder]));
+			const sameParent = folder === "/" || after.get(folder)?.nodeId === moveIntent.parentNodeId;
+			return (action) => sameParent && after.get(new_path(action))?.nodeId === action.id;
 		});
 	}
 

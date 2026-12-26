@@ -847,7 +847,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 					const why =
 						refused === "not_empty"
 							? "folder-not-empty"
-							: ["upload", "trash"].includes(send_kind(action))
+							: ["upload", "trash", "move"].includes(send_kind(action))
 								? "not-sent"
 								: "refused";
 					left.set(key_of(action), { why, path: where, code: refused });
@@ -862,7 +862,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 					if (outcome.lost) isAnswered = false;
 					const count = (againCounts.get(key_of(action)) ?? 0) + 1;
 					againCounts.set(key_of(action), count);
-					if (count === 2) left.set(key_of(action), { why: "not-sent", path: where, code });
+					if (count === 2 || (outcome.lost && action.do === "move")) {
+						left.set(key_of(action), { why: "not-sent", path: where, code });
+					}
 				}
 			}
 			if (busy.length > 0 && !(await pause(place, 2000))) for (const [key, note] of busy) left.set(key, note);
