@@ -312,7 +312,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			// Older two-way syncs recorded new uploads and downloads alike. A name cannot tell them apart.
 			if (isTwoWay) {
 				for (const row of state.base.values()) {
-					if (row.kind !== "file" || !row.here || row.own !== undefined) continue;
+					if (row.kind !== "file" || !row.here || (row.syncedPath && row.own !== undefined)) continue;
 					throw problem(
 						"unknown_origin",
 						"An older sync did not record which files are yours. Keep this folder and its state untouched. " +
@@ -759,7 +759,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state.save(before);
 		let done;
 		try {
-			done = await do_local_action(place, action, looks, saved, base.get(id)?.localHash);
+			// A temporary move of an original must survive a stop, even if its hash did not change.
+			const row = base.get(id);
+			done = await do_local_action(place, action, looks, saved, row?.own ? null : row?.localHash);
 		} catch (error) {
 			if (error.savedTo) report.safety.push(error.savedTo);
 			if (!["changed", "busy"].includes(error.code)) {

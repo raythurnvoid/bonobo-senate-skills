@@ -21,7 +21,7 @@
 //
 // Row of `base`:
 //   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped,
-//     own }
+//     own, syncedPath, revision }
 //   - `parentId` is null for an item directly inside the synced folder.
 //   - The two hashes can differ: the server changes line ends and removes a byte order mark.
 //   - `here`: the item was on the disk after the last sync. Only then a missing file means "deleted here".
@@ -34,6 +34,8 @@
 //   - `skipped`: the user skips this name now, or the name of a folder that it is in, in the cloud or here. Leave the
 //     item alone on both sides.
 //   - `own`: the user made these bytes, and the cloud has the same ones. When the synced folder is lost, the file stays.
+//   - `syncedPath`: the local path when these bytes were synced. Older records cannot prove who made them.
+//   - `revision`: the exact saved version, including its cloud path, used to guard a delete.
 //   - `localPlace`: { parentId, name, parked, aside } when the item is at another place on this disk. The name is
 //     a path when the item is inside a folder that exists only here. With `parked` or `aside`, sync gave this name and
 //     not the user, so it is never sent.
@@ -329,6 +331,17 @@ export function plan_sync(input) {
 	function is_changed(id, { hash } = at.get(id)) {
 		const row = base.get(id);
 		return hash !== row.localHash && hash !== row.writing?.hash;
+	}
+
+	// A stop after replacing the file can leave the old ownership flag beside a completed download.
+	function keep_on_loss(row, entry) {
+		if (is_changed(row.id, entry)) return true;
+		return (
+			input.rootLost &&
+			row.own &&
+			entry.hash === row.localHash &&
+			!(entry.fileId && entry.fileId === row.writing?.fileId)
+		);
 	}
 
 	// Folders with an unsure path somewhere below, for example a link. The scan does not list that path.
@@ -803,7 +816,7 @@ export function plan_sync(input) {
 			// The file of another item is under this copy. Forget that it was here, and it comes back.
 			if (other !== undefined) rowActions.push({ do: "settle", id: other, patch: notHere });
 			else {
-				const what = is_changed(id, copy) || (input.rootLost && row.own) ? "to-safety" : "remove";
+				const what = keep_on_loss(row, copy) ? "to-safety" : "remove";
 				diskActions.push({ do: what, path: copy.path, ...must_find(copy) });
 			}
 			continue;
@@ -830,7 +843,7 @@ export function plan_sync(input) {
 				else if (wish === "send") rowActions.push({ do: "forget", id });
 				else if (wish === "kept") notes.push({ why: "folder-kept", id, path: entry.path });
 				// A file that the user had before the first sync can be the only one, so it is no copy.
-			} else if (!is_changed(id) && !(input.rootLost && row.own)) {
+			} else if (!keep_on_loss(row, entry)) {
 				// "Replace" in the app puts the old file in the Trash and uploads a new one to its path. Keep the old file until
 				// the new one is loaded. Only the word "Trash" allows this: without it the caller may have lost access.
 				const next = new_file_for(id);
@@ -871,6 +884,7 @@ export function plan_sync(input) {
 			const written = {
 				version,
 				revision,
+				syncedPath: path,
 				cloudHash: hash,
 				localHash: hash,
 				fileId: entry.fileId,
@@ -921,6 +935,16 @@ export function plan_sync(input) {
 		if (entry.kind === "file" && item.state === "ready") {
 			const changedThere = item.version !== row.version;
 			const changedHere = entry.hash !== row.localHash;
+			// A rename changes the revision, even inside a moved folder. Verify the bytes while the copy still exists.
+			if (twoWay && row.syncedPath && row.syncedPath !== path && !changedHere && !changedThere && wish.go === "stay") {
+				const bytes = fetched.get(id);
+				if (bytes?.version !== item.version) {
+					diskActions.push({ do: "fetch", id, path, version: item.version });
+				} else if (bytes.hash === row.cloudHash && bytes.revision) {
+					rowActions.push({ do: "settle", id, patch: { revision: bytes.revision, syncedPath: path } });
+				}
+				continue;
+			}
 			// With `sending`, the new cloud version can be our own save. The user can have taken that edit back.
 			if (changedThere && !changedHere && row.sending == null) {
 				const { hash: expect, fileId } = entry;
@@ -937,6 +961,7 @@ export function plan_sync(input) {
 					const patch = {
 						version: item.version,
 						revision: bytes.revision,
+						syncedPath: path,
 						cloudHash: bytes.hash,
 						localHash: bytes.hash,
 						sending: null,
@@ -948,6 +973,7 @@ export function plan_sync(input) {
 					const patch = {
 						version: item.version,
 						revision: bytes.revision,
+						syncedPath: path,
 						cloudHash: bytes.hash,
 						localHash,
 						fileId,
@@ -1306,7 +1332,7 @@ export function before_action(action, base, cloud, bytes) {
 	if (action.do === "make-folder" || (action.do === "write" && action.expect === null)) {
 		const { id, kind, parentId, name } = cloud.get(action.id);
 		const unknown = { version: null, cloudHash: null, localHash: null, fileId: bytes?.fileId ?? null };
-		const place = { id, kind, parentId, name, ...unknown, ...placed, own: false };
+		const place = { id, kind, parentId, name, ...unknown, ...placed, own: false, syncedPath: action.path };
 		return [{ in: "base", id, row: { ...place, leaving: true, writing: bytes ?? null } }];
 	}
 	if (!row) return [];
@@ -1351,7 +1377,7 @@ export function after_action(action, done, base, cloud) {
 			const { version = null, cloudHash = null, localHash = null, fileId } = action;
 			const { kind, parentId, name } = item;
 			const bytes = { version, revision: action.revision, cloudHash, localHash, fileId, own: true };
-			const joined = base_row({ id, kind, parentId, name, ...bytes, ...placed });
+			const joined = base_row({ id, kind, parentId, name, ...bytes, ...placed, syncedPath: action.path });
 			if (action.instead === undefined) return [joined];
 			// What was in the old folder is in this one now. Without this, an edit in there would look like a new file.
 			const changes = [forget(action.instead), joined];
@@ -1372,6 +1398,7 @@ export function after_action(action, done, base, cloud) {
 			const bytes = {
 				version: done.version,
 				revision: done.revision,
+				syncedPath: action.path,
 				cloudHash: done.hash,
 				localHash: done.hash,
 				fileId: done.fileId,
@@ -1400,6 +1427,7 @@ export function after_action(action, done, base, cloud) {
 			const bytes = {
 				version: done.version,
 				revision: done.revision,
+				syncedPath: action.path,
 				cloudHash: done.hash,
 				localHash: action.hash,
 				fileId: action.fileId,
@@ -1414,6 +1442,7 @@ export function after_action(action, done, base, cloud) {
 			const bytes = {
 				version,
 				revision: done.revision,
+				syncedPath: action.path,
 				cloudHash: done.hash ?? null,
 				localHash: action.hash ?? null,
 				own: kind === "file",
