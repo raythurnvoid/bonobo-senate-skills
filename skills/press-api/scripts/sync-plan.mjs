@@ -1370,7 +1370,7 @@ export function after_action(action, done, base, cloud) {
 			const kind = action.do === "send-new" ? "file" : "folder";
 			const { parentId, name, fileId } = action;
 			const version = done.version ?? null;
-			const bytes = { version, cloudHash: done.hash ?? null, localHash: action.hash ?? null };
+			const bytes = { version, cloudHash: done.hash ?? null, localHash: action.hash ?? null, own: kind === "file" };
 			return [
 				base_row({ id: done.id, kind, parentId, name, ...bytes, fileId, ...placed }),
 				cloud_row({

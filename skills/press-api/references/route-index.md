@@ -31,6 +31,7 @@ Request bodies are strict. A field a route does not know returns 400 with a mess
 | `/api/v1/files/touch` | POST | client | Key, Run | `files:write` | none | [Files](files.md) |
 | `/api/v1/files/download-urls` | POST | client | Key, Run, Frame | `files:download` | none | [Files](files.md) |
 | `/api/v1/files/upload-urls` | POST | client | Key | `files:write` | none | [Files](files.md) |
+| `/api/v1/files/upload-stages` | POST | client | Key | `files:write` | none | [Files](files.md) |
 | `/api/v1/files/plugin-folders/ensure` | POST | client | Invoke Run, sealed Service grant | `files:write` | Service secret in writer mode | [Runtime](plugin-runtime.md) |
 | `/api/v1/files/plugin-archive` | POST | client | Invoke Run, sealed Service grant | `files:write` | Service secret in writer mode | [Runtime](plugin-runtime.md) |
 | `/api/v1/files/plugin-access/set` | POST | client | Invoke Run, sealed Service grant | `files:write` | Service secret in writer mode | [Runtime](plugin-runtime.md) |

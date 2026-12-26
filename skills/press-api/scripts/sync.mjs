@@ -817,17 +817,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				} else if (error && ["changed", "busy"].includes(error.code)) {
 					put_off(action, error);
 					isRight = false;
-					// Its empty file in the cloud must go before the next try.
-					if (outcome.isInCloud) isCloudOld = true;
 				} else if (error) {
 					record(error.stage ? error : local_failure(error), where, 1, false);
 					leave(action, error);
 				} else if (stop) {
 					stops.set(stop, { code, reason: outcome.reason });
 				} else if (refused) {
-					left.set(key_of(action), { why: "refused", path: where, code: refused });
-				} else if (outcome.pending) {
-					left.set(key_of(action), { why: "pending", path: where });
+					const why = send_kind(action) === "upload" ? "not-sent" : "refused";
+					left.set(key_of(action), { why, path: where, code: refused });
 				} else if (outcome.busy) {
 					busy.push([key_of(action), { why: "cloud-busy", path: where, code: outcome.busy }]);
 				} else if (outcome.lost && code) {
@@ -892,12 +889,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function run_plans() {
 		const { base, cloud, looks } = state;
 		const asked = state.about.get("asks") ?? [];
-		if (sender) await send_all(sender.cut_uploads());
 		for (;;) {
-			if (isCloudOld) {
-				await follow_cloud();
-				if (!stops.has("all")) await send_all(sender.cut_uploads());
-			}
+			if (isCloudOld) await follow_cloud();
 			const now = Date.now();
 			const tree = local_tree(place, looks, unsure, now);
 			const input = {

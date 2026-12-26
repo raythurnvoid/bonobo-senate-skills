@@ -22,9 +22,7 @@ const UPLOADS = 4;
 // An upload that stands still must not hold the round for ever. This is enough for a line with 20 KB in a second.
 const UPLOAD_MS = 60_000;
 const UPLOAD_BYTES_PER_MS = 20;
-// The server takes the bytes of an upload for 15 minutes, and looks at them a moment later. After this time it never will.
-const UPLOAD_OVER_MS = 60 * 60_000;
-// How long to wait for the end of a job, or until an upload is ready.
+// How long to wait for the end of a job.
 const RESULT_MS = 60_000;
 const RUNNING = ["queued", "running", "stopping", "awaiting_input"];
 
@@ -83,8 +81,7 @@ function outcome_of({ errorCode: code = "unknown", reason }) {
 
 /**
  * `send(actions)` sends the first actions of the list that fit in one call. The answer is a map from action to outcome:
- * `{ done }` for `after_action`, `{ error }` for a problem on this disk or with the upload, `{ pending }` for an upload
- * that is not ready yet, or an answer of `outcome_of`. An error with `isInCloud`: an empty file is in the cloud now. The
+ * `{ done }` for `after_action`, `{ error }` for a problem on this disk or with the upload, or an answer of `outcome_of`. The
  * caller did not send an action without an outcome: the server refused the whole call because of another one, or there
  * was no room.
  *
@@ -250,20 +247,6 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		return end(outcomes);
 	}
 
-	/**
-	 * Remember which uploads run. The server makes the file before its bytes come. When sync stops in between, an empty
-	 * file stays in the cloud for days, and it is in the way of the real one. See `cut_uploads`.
-	 */
-	function save_uploads(update) {
-		const row = update(state.about.get("uploads") ?? []);
-		state.save([{ in: "about", id: "uploads", row: row.length > 0 ? row : null }]);
-	}
-	const is_same = (a, b) => a.parentId === b.parentId && a.name === b.name;
-	const forget_uploads = (gone) =>
-		save_uploads((uploads) => uploads.filter((upload) => !gone.some((action) => is_same(upload, action))));
-	const note_upload = (action, facts) =>
-		save_uploads((uploads) => uploads.map((upload) => (is_same(upload, action) ? { ...upload, ...facts } : upload)));
-
 	async function send_uploads(actions) {
 		const outcomes = new Map();
 		const files = await open_files(actions, outcomes);
@@ -271,53 +254,77 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 
 		const sent = [...files.keys()];
 		const paths = new Map(sent.map((action) => [action, new_path(action)]));
-		forget_uploads(sent);
-		save_uploads((old) => [...old, ...sent.map(({ parentId, name }) => ({ parentId, name, id: null, sentAt: null }))]);
 		const bodies = sent.map((action) => ({
 			path: paths.get(action),
 			contentType: content_type(action.name),
 			size: files.get(action).size,
 			...folder_of(action),
 		}));
-		const result = await change("files/upload-urls", { files: bodies, overwrite: "fail", skipProcessing: true });
+		const route = "files/upload-stages";
+		const result = await change(route, { files: bodies, overwrite: "fail", skipProcessing: true });
 		if (!result?.ok) {
-			if (result) forget_uploads(sent);
+			if (result?.status === 404 || result?.status === 405) {
+				throw failure(route, "upload_unsupported", "The server does not support private uploads.");
+			}
 			return refuse(outcomes, paths, result);
 		}
-		const targets = result.json?.files;
-		if (targets?.length !== sent.length) {
-			throw failure("files/upload-urls", "invalid_response", "Incomplete answer about uploads.");
+		const stages = result.json?.stages;
+		if (!Array.isArray(stages) || stages.length !== sent.length) {
+			throw failure(route, "invalid_response", "Incomplete answer about uploads.");
 		}
-		const links = targets.map(({ uploadUrl }) => storage_url(origin, uploadUrl));
-		for (const [index, action] of sent.entries()) note_upload(action, { id: targets[index].nodeId });
+		const ids = new Set();
+		const links = stages.map(({ path, stageId, uploadUrl, headers }, index) => {
+			if (
+				path !== bodies[index].path ||
+				typeof stageId !== "string" ||
+				!stageId ||
+				ids.has(stageId) ||
+				headers?.["If-None-Match"] !== "*"
+			) {
+				throw failure(route, "invalid_response", "Wrong answer about an upload.");
+			}
+			ids.add(stageId);
+			return storage_url(origin, uploadUrl);
+		});
 
 		const queue = [...sent.entries()];
+		const published = new Map();
 		async function work() {
 			for (let next = queue.shift(); next; next = queue.shift()) {
 				const [index, action] = next;
-				const error = await put(links[index], targets[index].headers, files.get(action), action.path);
-				if (error) outcomes.set(action, { error, isInCloud: true });
-				else note_upload(action, { sentAt: Date.now() });
+				const { stageId, headers } = stages[index];
+				const error = await put(links[index], headers, files.get(action), action.path);
+				if (error) {
+					outcomes.set(action, { error });
+					continue;
+				}
+				const answer = await change(route, { stageId });
+				const file = answer?.json?.published;
+				if (!answer?.ok) {
+					outcomes.set(action, answer ? outcome_of(answer.json ?? {}) : { lost: true });
+				} else if (file?.path !== paths.get(action) || !file.nodeId || !file.revision) {
+					outcomes.set(action, { lost: true });
+				} else {
+					published.set(action, file);
+				}
 			}
 		}
 		await Promise.all(Array.from({ length: UPLOADS }, work));
 
-		for (let waited = 0; ; waited += 1000) {
-			const waiting = sent.filter((action) => !outcomes.has(action));
-			const now = await look(waiting.map((action) => paths.get(action)));
-			for (const action of waiting) {
-				const item = now.get(paths.get(action));
-				const { nodeId: id } = targets[sent.indexOf(action)];
-				// Somebody moved it or put it in the Trash.
-				if (item?.nodeId !== id) outcomes.set(action, { again: true });
-				else if (item.status === "ready") {
-					outcomes.set(action, { done: { id, version: item.contentVersion, hash: action.hash } });
-				} else if (waited >= RESULT_MS) outcomes.set(action, { pending: true });
+		const saved = await look([...published.values()].map(({ path }) => path));
+		for (const [action, file] of published) {
+			const item = saved.get(file.path);
+			if (
+				item?.status === "ready" &&
+				item.nodeId === file.nodeId &&
+				item.revision === file.revision &&
+				item.contentVersion
+			) {
+				outcomes.set(action, { done: { id: item.nodeId, version: item.contentVersion, hash: action.hash } });
+			} else {
+				outcomes.set(action, { lost: true });
 			}
-			if (outcomes.size >= actions.length) break;
-			await sleep(1000);
 		}
-		forget_uploads(sent.filter((action) => outcomes.get(action).done || outcomes.get(action).again));
 		return outcomes;
 	}
 
@@ -344,25 +351,6 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			if (attempt < 2 && (!response || response.status >= 500)) continue;
 			return failure("upload", "upload_failed", "Storage did not take the file.", response?.status);
 		}
-	}
-
-	/**
-	 * Uploads that never got their bytes. The answer has one action for each, which takes the empty file away.
-	 */
-	function cut_uploads() {
-		const actions = [];
-		save_uploads((uploads) =>
-			uploads.filter((upload) => {
-				const is_it = (item) => (upload.id === null ? is_same(item, upload) : item.id === upload.id);
-				const item = [...cloud.values()].find((each) => each.state === "pending" && is_it(each));
-				if (!item) return false;
-				const isCut = upload.sentAt === null || Date.now() - upload.sentAt > UPLOAD_OVER_MS;
-				if (isCut)
-					actions.push({ do: "trash", id: item.id, kind: "file", version: item.version, there: null, files: 0 });
-				return true;
-			}),
-		);
-		return actions;
 	}
 
 	/**
@@ -516,5 +504,5 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		return senders[kind](group.slice(0, ["move", "trash"].includes(kind) ? PATHS_SIZE : GROUP_SIZE));
 	}
 
-	return { send, cut_uploads };
+	return { send };
 }
