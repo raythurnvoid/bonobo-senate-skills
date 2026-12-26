@@ -239,7 +239,9 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			// Another program can save the file right after us. Then nobody knows which version has our bytes.
 			if (answer && item?.nodeId === answer.nodeId && item.revision === answer.revision) {
 				const { hash } = texts.get(action);
-				outcomes.set(action, { done: { id: item.nodeId, version: item.contentVersion, hash } });
+				outcomes.set(action, {
+					done: { id: item.nodeId, version: item.contentVersion, revision: item.revision, hash },
+				});
 			} else {
 				outcomes.set(action, error ? outcome_of(error) : { lost: true });
 			}
@@ -329,7 +331,9 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				item.revision === file.revision &&
 				item.contentVersion
 			) {
-				outcomes.set(action, { done: { id: item.nodeId, version: item.contentVersion, hash: action.hash } });
+				outcomes.set(action, {
+					done: { id: item.nodeId, version: item.contentVersion, revision: item.revision, hash: action.hash },
+				});
 			} else {
 				outcomes.set(action, { lost: true });
 			}
@@ -401,7 +405,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		const isDone = await look_done();
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
-			if (isDone(action)) outcomes.set(action, { done: {} });
+			if (action.do === "trash" && error) outcomes.set(action, { refused: error.errorCode });
+			else if (isDone(action)) outcomes.set(action, { done: {} });
 			else if (RUNNING.includes(job?.status)) outcomes.set(action, { lost: true });
 			else outcomes.set(action, error ? outcome_of(error) : { again: true });
 		}
@@ -479,15 +484,31 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				continue;
 			}
 			const item = now.get(path_of(id));
-			const isSame =
-				item?.nodeId === id && (kind === "folder" ? await is_known_folder(id) : item.contentVersion === version);
-			if (isSame) paths.set(action, path_of(id));
-			else outcomes.set(action, { again: true });
+			const row = base.get(id);
+			if (!row?.here || item?.nodeId !== id || row.kind !== kind || item.kind !== kind) {
+				outcomes.set(action, { refused: "target_changed" });
+			} else if (
+				kind === "file" &&
+				(!row.revision || row.revision !== item.revision || row.version !== version || item.contentVersion !== version)
+			) {
+				outcomes.set(action, { refused: row.revision ? "target_changed" : "missing_revision" });
+			} else if (kind === "folder" && !(await is_known_folder(id))) {
+				outcomes.set(action, { again: true });
+			} else paths.set(action, path_of(id));
 		}
 		if (paths.size === 0) return outcomes;
 
+		const targets = [...paths].map(([{ id, kind }, path]) => ({
+			path,
+			nodeId: id,
+			...(kind === "file" ? { expectedRevision: base.get(id).revision } : {}),
+		}));
 		const end = begin([...paths.keys()]);
-		const result = await change("files/delete", { paths: [...paths.values()], requestId: randomUUID() });
+		const result = await change("files/delete", { paths: targets, requestId: randomUUID() });
+		if (["invalid_input", "update_required", "conflict"].includes(result?.json?.errorCode)) {
+			for (const action of paths.keys()) outcomes.set(action, { refused: result.json.errorCode });
+			return end(outcomes);
+		}
 		if (!result?.ok) return end(refuse(outcomes, paths, result));
 		return end(
 			await finish_job(result.json, paths, outcomes, async () => {

@@ -194,9 +194,11 @@ Make folders, like `mkdir -p`.
 
 Move files and folders to Trash, like `rm -r` with several paths.
 
-- Body: `{ paths, requestId, unsharedOnly? }`, 1 to 200 absolute paths with no repeats, not `/`. Split a longer list into several calls. `requestId` works like in `move`.
+- Send `{ paths, requestId, unsharedOnly? }` with 1 to 200 distinct absolute paths other than `/`. Ordinary deletes use strings. Split a longer list across calls. `requestId` works like in `move`.
+- For `unsharedOnly: true`, each entry in `paths` must be `{ path, nodeId, expectedRevision }` for a file or `{ path, nodeId }` for a folder. Save these values when syncing. Never use a new lookup by name to authorize an old delete. Send a folder separately from its descendants. Check the contents before sending a folder.
+- A protected delete can return 409 `update_required` for an old client or `conflict` if a target changed. A server that expects strings rejects the objects. Stop in all three cases. Never retry with fewer checks. Keep the same conditions for a lost reply.
 - A key bound to a service account deletes only what the account itself may change.
-- It moves what it can to Trash and refuses each bad path alone. `restore` and the app Trash bring items back.
+- Ordinary requests move what they can and refuse each bad path alone. A protected request with a missing, locked or shared target starts no job. Later refusals can leave a job partly done. `restore` and the app Trash bring items back.
 - Success: `{ jobId, isDone, refused: [{ path, message, errorCode }] }`. `refused` names missing paths (`not_found`), locked paths and paths inside a locked folder (`permission_denied`), and items the job refused, such as a read-only file inside a folder (`read_only`).
 - A delete that moved something to Trash always has a `jobId`. A big folder goes on in the background: `isDone: false`. `jobId` is `null` only when every path was refused.
 - Send the same `requestId` and body again after a lost answer: you get the same `jobId` and the same `refused` back for 7 days after the job ends, and nothing new is deleted, even if a new item took the path since. The same `requestId` with another body is 409. A delete that refused every path saves nothing, so its retry runs again.
@@ -299,7 +301,8 @@ For a whole folder, use the [resumable download command](download.md).
 
 Get temporary download links by node ID.
 
-- Body: `{ fileNodeIds, expiresInSeconds?, download?, savedOnly? }`. Send at most 20 IDs to avoid clipping.
+- Send `{ fileNodeIds, expiresInSeconds?, download?, savedOnly?, includeRevision? }`. Send at most 20 IDs to avoid clipping.
+- For two-way sync use a personal key with write access and set `savedOnly` and `includeRevision` to true. Save the returned revision with the downloaded copy. If it is missing, keep the file out of automatic deletes.
 - Success: `items`, `errors`, and `truncated`. Each item has its authorized URL and file facts. Maximum URL life is 900 seconds. `download: true` asks for attachment download.
 - Without `savedOnly`, the server first saves text that somebody is typing, and that makes a new version. `savedOnly: true` gives the last saved bytes and changes nothing. Use it for a copy that you refresh often.
 - `contentVersion` of an item is the version of exactly the bytes behind its URL, the same value as in `list`.

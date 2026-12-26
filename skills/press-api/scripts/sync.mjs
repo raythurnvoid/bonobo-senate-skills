@@ -598,7 +598,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function sign(actions) {
 		const links = new Map();
 		async function ask(some, tries) {
-			const body = { fileNodeIds: some.map((action) => action.id), savedOnly: true };
+			const body = {
+				fileNodeIds: some.map((action) => action.id),
+				savedOnly: true,
+				...(settings.twoWay ? { includeRevision: true } : {}),
+			};
 			const paths = some.map((action) => action.path);
 			try {
 				const signed = await request("files/download-urls", body, paths, tries);
@@ -665,7 +669,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
-						downloads.set(action.id, { ...saved, version: link.contentVersion });
+						downloads.set(action.id, { ...saved, version: link.contentVersion, revision: link.revision });
 						report.bytes += saved.size;
 					} catch (cause) {
 						// Four downloads can wait at the same time. Count this time once.
@@ -735,8 +739,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const { base, cloud, looks } = state;
 		const { id } = action;
 		if (action.do === "fetch") {
-			const { version, hash } = downloads.get(id);
-			fetched.set(id, { version, hash });
+			const { version, hash, revision } = downloads.get(id);
+			fetched.set(id, { version, hash, revision });
 			drop_download(id);
 			state.save(after_action(action, { version, hash }, base, cloud));
 			count_action(action);
@@ -834,7 +838,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				} else if (stop) {
 					stops.set(stop, { code, reason: outcome.reason });
 				} else if (refused) {
-					const why = send_kind(action) === "upload" ? "not-sent" : "refused";
+					const why = ["upload", "trash"].includes(send_kind(action)) ? "not-sent" : "refused";
 					left.set(key_of(action), { why, path: where, code: refused });
 				} else if (outcome.busy) {
 					busy.push([key_of(action), { why: "cloud-busy", path: where, code: outcome.busy }]);

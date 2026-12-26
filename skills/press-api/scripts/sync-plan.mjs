@@ -867,8 +867,16 @@ export function plan_sync(input) {
 		const path = entry.path;
 
 		if (row.writing) {
-			const { version, hash } = row.writing;
-			const written = { version, cloudHash: hash, localHash: hash, fileId: entry.fileId, leaving: false, own: false };
+			const { version, hash, revision } = row.writing;
+			const written = {
+				version,
+				revision,
+				cloudHash: hash,
+				localHash: hash,
+				fileId: entry.fileId,
+				leaving: false,
+				own: false,
+			};
 			const patch = entry.hash === hash ? { ...written, writing: null } : { writing: null };
 			rowActions.push({ do: "settle", id, patch });
 			continue;
@@ -926,11 +934,25 @@ export function plan_sync(input) {
 					diskActions.push({ do: "fetch", id, path, version: item.version });
 				} else if (row.sending != null && row.sending === bytes.hash) {
 					// Sync stopped after its own save. The cloud has our earlier bytes, so this is no conflict.
-					const patch = { version: item.version, cloudHash: bytes.hash, localHash: bytes.hash, sending: null, own: true };
+					const patch = {
+						version: item.version,
+						revision: bytes.revision,
+						cloudHash: bytes.hash,
+						localHash: bytes.hash,
+						sending: null,
+						own: true,
+					};
 					rowActions.push({ do: "settle", id, patch });
 				} else if (same_bytes(entry, bytes.hash)) {
 					const { hash: localHash, fileId } = entry;
-					const patch = { version: item.version, cloudHash: bytes.hash, localHash, fileId, own: true };
+					const patch = {
+						version: item.version,
+						revision: bytes.revision,
+						cloudHash: bytes.hash,
+						localHash,
+						fileId,
+						own: true,
+					};
 					rowActions.push({ do: "settle", id, patch });
 				} else if (changedHere) {
 					set_aside(entry, id, false);
@@ -1039,7 +1061,14 @@ export function plan_sync(input) {
 				diskActions.push({ do: "fetch", id, path, version: item.version });
 			} else if (same_bytes(spot.entry, bytes.hash)) {
 				const { hash, fileId } = spot.entry;
-				rowActions.push({ ...join, version: item.version, cloudHash: bytes.hash, localHash: hash, fileId });
+				rowActions.push({
+					...join,
+					version: item.version,
+					revision: bytes.revision,
+					cloudHash: bytes.hash,
+					localHash: hash,
+					fileId,
+				});
 			} else {
 				set_aside(spot.entry, spot.other, true);
 			}
@@ -1321,7 +1350,7 @@ export function after_action(action, done, base, cloud) {
 		case "join": {
 			const { version = null, cloudHash = null, localHash = null, fileId } = action;
 			const { kind, parentId, name } = item;
-			const bytes = { version, cloudHash, localHash, fileId, own: true };
+			const bytes = { version, revision: action.revision, cloudHash, localHash, fileId, own: true };
 			const joined = base_row({ id, kind, parentId, name, ...bytes, ...placed });
 			if (action.instead === undefined) return [joined];
 			// What was in the old folder is in this one now. Without this, an edit in there would look like a new file.
@@ -1340,7 +1369,13 @@ export function after_action(action, done, base, cloud) {
 		}
 		case "write": {
 			// The server can answer with newer bytes than the plan asked for. Save the version of these bytes.
-			const bytes = { version: done.version, cloudHash: done.hash, localHash: done.hash, fileId: done.fileId };
+			const bytes = {
+				version: done.version,
+				revision: done.revision,
+				cloudHash: done.hash,
+				localHash: done.hash,
+				fileId: done.fileId,
+			};
 			const { kind, parentId, name } = item;
 			const isNew = action.expect === null || action.instead !== undefined;
 			const written = isNew
@@ -1362,7 +1397,13 @@ export function after_action(action, done, base, cloud) {
 			return action.forget ? [forget(id)] : [base_row({ ...row, here: false, leaving: false, localPlace: null })];
 		case "save": {
 			// A program can have replaced the file, and the user can rename it before the next plan.
-			const bytes = { version: done.version, cloudHash: done.hash, localHash: action.hash, fileId: action.fileId };
+			const bytes = {
+				version: done.version,
+				revision: done.revision,
+				cloudHash: done.hash,
+				localHash: action.hash,
+				fileId: action.fileId,
+			};
 			return [base_row({ ...row, ...bytes, sending: null, own: true }), cloud_row({ ...item, version: done.version })];
 		}
 		case "send-new":
@@ -1370,7 +1411,13 @@ export function after_action(action, done, base, cloud) {
 			const kind = action.do === "send-new" ? "file" : "folder";
 			const { parentId, name, fileId } = action;
 			const version = done.version ?? null;
-			const bytes = { version, cloudHash: done.hash ?? null, localHash: action.hash ?? null, own: kind === "file" };
+			const bytes = {
+				version,
+				revision: done.revision,
+				cloudHash: done.hash ?? null,
+				localHash: action.hash ?? null,
+				own: kind === "file",
+			};
 			return [
 				base_row({ id: done.id, kind, parentId, name, ...bytes, fileId, ...placed }),
 				cloud_row({

@@ -57,6 +57,9 @@ Files:
                                   goes to the Trash. Give it at the first sync, into an empty folder. It stays on for
                                   this folder, and a one-way folder never becomes two-way. It needs a personal key with
                                   files:write, and a workspace of your personal organization.
+                                  A delete needs the original ID and saved file revision. A changed target stays.
+                                  If an older sync cannot tell which files you made, keep the folder and its state.
+                                  Sync to a new empty folder. Compare contents and recover only work you know is yours.
                                   It sends only while no other person can open the workspace. One public link, one
                                   restricted folder, or one folder that is shared on its own, also with a plugin, stops
                                   all sends. Then the report says why, and your changes wait in <dir>. Downloads go on,
