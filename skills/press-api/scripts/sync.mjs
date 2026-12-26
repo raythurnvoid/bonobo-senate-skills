@@ -670,8 +670,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
-						const syncedPath = (source === "/" ? "/" : source + "/") + cloud_path(action.id);
-						downloads.set(action.id, { ...saved, version: link.contentVersion, revision: link.revision, syncedPath });
+						// A move can change the path between the list and the signed download.
+						const syncedPath = link.revisionPath ?? (source === "/" ? "/" : source + "/") + cloud_path(action.id);
+						const revision = link.revisionPath ? link.revision : undefined;
+						downloads.set(action.id, { ...saved, version: link.contentVersion, revision, syncedPath });
 						report.bytes += saved.size;
 					} catch (cause) {
 						// Four downloads can wait at the same time. Count this time once.

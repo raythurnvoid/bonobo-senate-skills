@@ -203,7 +203,7 @@ Move files and folders to Trash, like `rm -r` with several paths.
 - Ordinary requests move what they can and refuse each bad path alone. A protected request with a missing, locked or shared target starts no job. Later refusals can leave a job partly done. `restore` and the app Trash bring items back.
 - Success: `{ jobId, isDone, refused: [{ path, message, errorCode }] }`. `refused` names missing paths (`not_found`), locked paths and paths inside a locked folder (`permission_denied`), and items the job refused, such as a read-only file inside a folder (`read_only`).
 - A delete that moved something to Trash always has a `jobId`. A big folder goes on in the background: `isDone: false`. `jobId` is `null` only when every path was refused.
-- Send the same `requestId` and body again after a lost answer: you get the same `jobId` and the same `refused` back for 7 days after the job ends, and nothing new is deleted, even if a new item took the path since. The same `requestId` with another body is 409. A delete that refused every path saves nothing, so its retry runs again.
+- Send the same `requestId` and body again after a lost answer: you get the same `jobId` and the same `refused` back for 7 days after the job ends, and nothing new is deleted, even if a new item took the path since. The same `requestId` with another body is 409. Only requests that start no job save nothing and run again on retry. A protected job can refuse every folder and still return a job ID.
 - Read `jobs/get` for the final result, even when a retry says `isDone: true`. The first answer may not include later failures. The helper's `rm --wait` reads it and exits 1 for a failed job or any refused item.
 - 429 means too many changes in a row; wait `retryAfterMs`.
 
@@ -304,7 +304,7 @@ For a whole folder, use the [resumable download command](download.md).
 Get temporary download links by node ID.
 
 - Send `{ fileNodeIds, expiresInSeconds?, download?, savedOnly?, includeRevision? }`. Send at most 20 IDs to avoid clipping.
-- For two-way sync use a personal key with write access and set `savedOnly` and `includeRevision` to true. Save the returned revision with the downloaded copy. If it is missing, keep the file out of automatic deletes.
+- For two-way sync use a personal key with list, download and write access. Set `savedOnly` and `includeRevision` to true. Keep `revision` and `revisionPath` together with the downloaded copy. A move can change the path after listing. If either field is missing, keep the file out of automatic deletes.
 - Success: `items`, `errors`, and `truncated`. Each item has its authorized URL and file facts. Maximum URL life is 900 seconds. `download: true` asks for attachment download.
 - Without `savedOnly`, the server first saves text that somebody is typing, and that makes a new version. `savedOnly: true` gives the last saved bytes and changes nothing. Use it for a copy that you refresh often.
 - `contentVersion` of an item is the version of exactly the bytes behind its URL, the same value as in `list`.
