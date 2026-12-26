@@ -297,7 +297,7 @@ export function plan_sync(input) {
 		find_moved_folders();
 	}
 	// Hard links share a disk ID. Match unchanged names first, after all folders are known.
-	const held = new Set();
+	const waitingLinks = new Set();
 	const movedFiles = new Map();
 	for (const row of missing) {
 		if (row.kind !== "file" || !byFileId.has(row.fileId)) continue;
@@ -327,9 +327,9 @@ export function plan_sync(input) {
 		const left = entries.filter((entry) => !owner.has(entry.path));
 		const lost = rows.filter((row) => !at.has(row.id));
 		if (left.length === 1 && lost.length === 1) match(lost[0], left[0]);
-		else if (twoWay && left.length && lost.length && lost.every((row) => !gone_as(row.id))) {
+		else if (twoWay && !input.rootLost && left.length && lost.length && lost.every((row) => !gone_as(row.id))) {
 			// Several names changed together. Do not send a guessed move or delete.
-			for (const row of lost) held.add(row.id);
+			for (const row of lost) waitingLinks.add(row.id);
 			for (const entry of left) {
 				unsure.add(fold(entry.path));
 				waiting.push({ path: entry.path });
@@ -337,13 +337,14 @@ export function plan_sync(input) {
 		}
 	}
 	for (const row of missing) {
-		if (row.kind !== "file" || at.has(row.id) || held.has(row.id)) continue;
+		if (row.kind !== "file" || at.has(row.id) || waitingLinks.has(row.id)) continue;
 		const entry = find_moved(row);
 		if (entry) match(row, entry);
 	}
 
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
 	// that somebody is writing, or a file that is missing for the first time.
+	const held = new Set(waitingLinks);
 	// The ones that stay on hold until the user changes the skipped names.
 	const leftAlone = new Set();
 	const skippedHere = new Set();
@@ -504,7 +505,8 @@ export function plan_sync(input) {
 	if (twoWay) {
 		for (const row of missing) {
 			const { id } = row;
-			if (at.has(id) || skippedHere.has(id)) continue;
+			// A renamed link is still here even when its old folder is gone.
+			if (at.has(id) || skippedHere.has(id) || waitingLinks.has(id)) continue;
 			// A stop can leave the child marked present after its parent was marked absent.
 			// A folder that the scan skipped may still be here, with edits inside.
 			if (
