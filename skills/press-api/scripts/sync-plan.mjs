@@ -15,9 +15,8 @@
 // - `folderFileId`: the file id of the folder that the action writes into. When the user swaps two folders, a path
 //   leads to another folder, and a private file could land in an open one.
 // An id that is null is not checked: that is the synced folder itself, or a disk without file ids.
-// - `there`, `files`: only for "trash". `files` counts the files in it. `there` is the file id of another entry that has
-//   the path of the deleted item now, or null. When something else of the same `kind` is there, the user took the delete
-//   back.
+// - `there`: for "trash", the file id of another entry at the deleted item's path, or null. When something else of
+//   the same `kind` is there, the user took the delete back.
 //
 // Row of `base`:
 //   { id, kind, parentId, name, version, cloudHash, localHash, fileId, here, leaving, localPlace, writing, sending, skipped,
@@ -892,7 +891,14 @@ export function plan_sync(input) {
 
 		const wish = place_wish(id);
 		if (wish.note) notes.push({ why: wish.note, id, path });
-		if (wish.go === "wait") waiting.push({ id, path });
+		if (wish.go === "wait") {
+			waiting.push({ id, path });
+			// A new local folder can wait for sharing to end. An editor may replace the file before then.
+			if (expected.get(id) !== path) {
+				rowActions.push({ do: "settle", id, patch: { localPlace: place_here(entry), fileId: entry.fileId } });
+				continue;
+			}
+		}
 		if (wish.go === "settle") {
 			const { parentId, name } = item;
 			rowActions.push({ do: "settle", id, patch: { parentId, name, localPlace: null, leaving: false } });
@@ -1010,8 +1016,8 @@ export function plan_sync(input) {
 
 	// Cloud items that are not on the disk.
 
-	const trashes = new Map();
-	const trashedFiles = [];
+	const trashes = [];
+	let trashedFiles = 0;
 	for (const [id, item] of cloud) {
 		const old = base.get(id);
 		if (old?.skipped) {
@@ -1036,13 +1042,13 @@ export function plan_sync(input) {
 			continue;
 		}
 		if (wish === "trash") {
-			if (item.kind === "file") trashedFiles.push(id);
+			if (item.kind === "file") trashedFiles++;
 			const parentWish = item.parentId === null || at.has(item.parentId) ? null : missing_wish(item.parentId);
 			// A missing folder must never turn into a list of child deletes.
 			if (parentWish !== "trash" && parentWish !== "wait") {
 				const path = expected.get(id);
 				const there = (path !== undefined && entry_at(path)?.fileId) || null;
-				trashes.set(id, { do: "trash", id, kind: item.kind, version: item.version, path, there, files: 0 });
+				trashes.push({ do: "trash", id, kind: item.kind, version: item.version, path, there });
 			}
 			continue;
 		}
@@ -1093,24 +1099,19 @@ export function plan_sync(input) {
 		}
 	}
 
-	// Count the files inside a folder for the one call of this folder.
-	for (const id of trashedFiles) {
-		let top = id;
-		while (top !== null && !trashes.has(top)) top = cloud.get(top).parentId;
-		if (top !== null) trashes.get(top).files++;
-	}
-
 	// A lost drive or a wrong command can look like many deletes. Count the whole day, because a tool can
 	// delete a few files in each round.
 	let knownFiles = lastDay.deletes;
-	// A file already counted for a background delete can still have a row until the next sync.
-	for (const row of base.values()) if (row.kind === "file" && row.here && !row.leaving) knownFiles++;
-	const deletes = lastDay.deletes + trashedFiles.length;
+	// A refused file still counts even while it waits to come back. A deleted file can still have an old row.
+	for (const row of base.values()) {
+		if (row.kind === "file" && ((row.here && !row.leaving) || standing(row.id) === "ready")) knownFiles++;
+	}
+	const deletes = lastDay.deletes + trashedFiles;
 	const isMassDelete =
 		deletes > MASS_DELETE_FILES || (knownFiles >= MASS_DELETE_SHARE_FROM && deletes * 2 > knownFiles);
-	const isDeleteAsked = trashedFiles.length > 0 && isMassDelete && !confirmed.has("mass-delete");
+	const isDeleteAsked = trashedFiles > 0 && isMassDelete && !confirmed.has("mass-delete");
 	if (isDeleteAsked) asks.push({ ask: "mass-delete", files: deletes });
-	for (const action of trashes.values()) {
+	for (const action of trashes) {
 		if (isDeleteAsked) waiting.push({ id: action.id, ask: "mass-delete" });
 		else cloudActions.push(action);
 	}

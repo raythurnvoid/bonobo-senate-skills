@@ -174,7 +174,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			for (const action of actions) {
 				const { done, lost, job } = outcomes.get(action) ?? {};
 				// Keep the leaving marker when someone could have restored this item.
-				if (job && (RUNNING.includes(job.status) || job.progress?.completed)) {
+				if (job && (RUNNING.includes(job.status) || job.progress?.completed || job.progress?.skipped)) {
 					// A partial job can include folders. Count at most the files we submitted.
 					counted = RUNNING.includes(job.status) ? files : Math.min(files, job.progress.completed);
 				} else if (!done && !lost) undo.push(...old.get(action));
@@ -432,7 +432,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			if (!RUNNING.includes(job?.status) || waited >= RESULT_MS) break;
 			await sleep(1000);
 		}
-		const incomplete = job && job.status !== "succeeded";
+		const incomplete = job && (job.status !== "succeeded" || job.progress?.skipped);
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
 			if (error) {
@@ -440,8 +440,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				const outcome = isRefused ? { refused: error.errorCode } : outcome_of(error);
 				if (incomplete) outcome.job = job;
 				outcomes.set(action, outcome);
-			} else if (job?.status === "succeeded") outcomes.set(action, { done: {} });
-			else if (incomplete) outcomes.set(action, { job });
+			} else if (incomplete) outcomes.set(action, { job });
+			else if (job?.status === "succeeded") outcomes.set(action, { done: {} });
 			else if (action.do === "move") outcomes.set(action, { lost: true });
 			else outcomes.set(action, { again: true });
 		}

@@ -988,6 +988,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			else if (status === "canceled") messages.push(name + " canceled.");
 			else if (status === "timed_out") messages.push(name + " timed out.");
 			else if (status === "partial") messages.push(name + " finished in part.");
+			else if (status === "succeeded") messages.push(name + " finished with " + progress.skipped + " skipped.");
 			else messages.push(name + " is still running in Bonobo Senate.");
 			if (progress?.total != null) messages.push(completed + " of " + progress.total + " items moved.");
 			if (errorMessage) messages.push(errorMessage);
