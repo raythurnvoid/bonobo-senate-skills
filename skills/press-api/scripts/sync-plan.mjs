@@ -35,9 +35,9 @@
 //   - `own`: the user made these bytes, and the cloud has the same ones. When the synced folder is lost, the file stays.
 //   - `syncedPath`: the absolute cloud path for the saved revision. A move keeps it. Older records cannot prove who made them.
 //   - `revision`: the exact saved version, including its cloud path, used to guard a delete.
-//   - `localPlace`: { parentId, name, parked, aside } when the item is at another place on this disk. The name is
-//     a path when the item is inside a folder that exists only here. With `parked` or `aside`, sync gave this name and
-//     not the user, so it is never sent.
+//   - `localPlace`: { parentId, name, folderFileId, parked, aside } when the item is at another place on this disk.
+//     Inside a new folder, the name can be a path. While waiting for the folder, keep its disk ID too.
+//     With `parked` or `aside`, sync gave this name, so it is never sent.
 //
 // Item of `cloud`:
 //   { id, kind, parentId, name, state, version, readOnly, hidden }
@@ -176,8 +176,8 @@ export function plan_sync(input) {
 		owner.set(entry.path, row.id);
 	}
 
-	const diskIds = new Set(input.skippedFileIds);
-	for (const entry of local) if (entry.fileId != null) diskIds.add(entry.fileId);
+	const byFileId = new Map();
+	for (const entry of local) if (entry.fileId != null) byFileId.set(entry.fileId, entry);
 	// Also of an item that is about to come back: its old file can be at the path of another item.
 	const knownIds = new Set();
 	// Each file that is here, as its id and its bytes.
@@ -207,7 +207,7 @@ export function plan_sync(input) {
 		const { fileId, hash } = entry;
 		if (fileId != null && fileId === row.fileId) return false;
 		const isKnown = knownIds.has(fileId);
-		const isElsewhere = diskIds.has(row.fileId);
+		const isElsewhere = byFileId.has(row.fileId) || input.skippedFileIds?.has(row.fileId);
 		// The path holds another known folder, or this folder is somewhere else. Trust the ids then: private
 		// files must not land in an open folder because two folders changed their names.
 		if (row.kind === "folder") return isKnown || isElsewhere;
@@ -231,9 +231,12 @@ export function plan_sync(input) {
 			for (const row of rowsIn.get(id) ?? []) {
 				if (seen.has(row.id)) continue;
 				seen.add(row.id);
-				const { name } = row.localPlace ?? row;
-				const entry = entry_at(join_path(path, name));
-				expected.set(row.id, join_path(path, name));
+				// The folder can move before sync saves its cloud ID. An editor can replace the file inside it.
+				const { name, folderFileId } = row.localPlace ?? row;
+				const folder = byFileId.get(folderFileId);
+				const here = folder ? join_path(folder.path, name_of(name)) : join_path(path, name);
+				const entry = entry_at(here);
+				expected.set(row.id, here);
 				if (entry && entry.kind === row.kind && !owner.has(entry.path) && !is_other_entry(row, entry)) {
 					match(row, entry);
 					if (row.kind === "folder") queue.push([row.id, entry.path]);
@@ -247,11 +250,6 @@ export function plan_sync(input) {
 
 	// Then look for the file id of an item that is not at its path. Its bytes can be new too: the user
 	// renamed and changed it.
-	const byFileId = new Map();
-	for (const entry of local) {
-		if (entry.fileId != null && !owner.has(entry.path)) byFileId.set(entry.fileId, entry);
-	}
-
 	function find_moved(row) {
 		for (const fileId of [row.fileId, row.writing?.fileId]) {
 			const entry = fileId == null ? undefined : byFileId.get(fileId);
@@ -894,9 +892,9 @@ export function plan_sync(input) {
 		if (wish.note) notes.push({ why: wish.note, id, path });
 		if (wish.go === "wait") {
 			waiting.push({ id, path });
-			// A new local folder can wait for sharing to end. An editor may replace the file before then.
 			const localPlace = place_here(entry);
-			if (!same_place(row.localPlace ?? row, localPlace)) {
+			if (folder_id(path) === undefined) localPlace.folderFileId = folder_file_id(path);
+			if (!same_place(row.localPlace ?? row, localPlace) || row.localPlace?.folderFileId !== localPlace.folderFileId) {
 				rowActions.push({ do: "settle", id, patch: { localPlace, fileId: entry.fileId } });
 				continue;
 			}
