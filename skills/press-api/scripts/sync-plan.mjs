@@ -86,7 +86,7 @@ export function join_path(folder, name) {
 }
 
 function same_place(a, b) {
-	return a.parentId === b.parentId && a.name === b.name;
+	return a.parentId === b.parentId && a.name === b.name && a.folderFileId === b.folderFileId;
 }
 
 function same_bytes(entry, cloudHash) {
@@ -131,7 +131,9 @@ export function plan_sync(input) {
 
 	// Folded folder path to its entries by folded name.
 	const folders = new Map([["", new Map()]]);
+	const byFileId = new Map();
 	for (const entry of local) {
+		if (entry.fileId != null) byFileId.set(entry.fileId, entry);
 		const path = fold(entry.path);
 		const parent = parent_of(path);
 		if (!folders.has(parent)) folders.set(parent, new Map());
@@ -157,7 +159,9 @@ export function plan_sync(input) {
 	const rowsIn = new Map();
 	for (const row of base.values()) {
 		if (!row.here) continue;
-		const { parentId } = row.localPlace ?? row;
+		// A folder known by its disk ID can move out of a parent that the user then removes.
+		const place = row.localPlace ?? row;
+		const parentId = byFileId.has(place.folderFileId) ? null : place.parentId;
 		if (!rowsIn.has(parentId)) rowsIn.set(parentId, []);
 		rowsIn.get(parentId).push(row);
 	}
@@ -176,8 +180,6 @@ export function plan_sync(input) {
 		owner.set(entry.path, row.id);
 	}
 
-	const byFileId = new Map();
-	for (const entry of local) if (entry.fileId != null) byFileId.set(entry.fileId, entry);
 	// Also of an item that is about to come back: its old file can be at the path of another item.
 	const knownIds = new Set();
 	// Each file that is here, as its id and its bytes.
@@ -293,6 +295,10 @@ export function plan_sync(input) {
 			missing.push(base.get(id));
 		}
 		find_moved_folders();
+	}
+	// Hard links share a disk ID. After all folders are matched, prefer the link that still needs a match.
+	for (const entry of local) {
+		if (entry.kind === "file" && entry.fileId != null && !owner.has(entry.path)) byFileId.set(entry.fileId, entry);
 	}
 	for (const row of missing) {
 		if (row.kind !== "file" || at.has(row.id)) continue;
@@ -698,10 +704,15 @@ export function plan_sync(input) {
 	}
 
 	function place_here(entry) {
-		let folder = parent_of(entry.path);
+		const parent = parent_of(entry.path);
+		let folder = parent;
 		while (folder !== "" && !owner.has(folder)) folder = parent_of(folder);
-		if (folder === "") return { parentId: null, name: entry.path };
-		return { parentId: owner.get(folder), name: entry.path.slice(folder.length + 1) };
+		const place =
+			folder === ""
+				? { parentId: null, name: entry.path }
+				: { parentId: owner.get(folder), name: entry.path.slice(folder.length + 1) };
+		if (folder !== parent) place.folderFileId = folder_file_id(entry.path);
+		return place;
 	}
 
 	// Correct the rows that still expect this path. True when there is none.
@@ -893,8 +904,7 @@ export function plan_sync(input) {
 		if (wish.go === "wait") {
 			waiting.push({ id, path });
 			const localPlace = place_here(entry);
-			if (folder_id(path) === undefined) localPlace.folderFileId = folder_file_id(path);
-			if (!same_place(row.localPlace ?? row, localPlace) || row.localPlace?.folderFileId !== localPlace.folderFileId) {
+			if (!same_place(row.localPlace ?? row, localPlace)) {
 				rowActions.push({ do: "settle", id, patch: { localPlace, fileId: entry.fileId } });
 				continue;
 			}
