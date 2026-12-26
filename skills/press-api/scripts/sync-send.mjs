@@ -164,9 +164,10 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			);
 		}
 		// Count submitted files before Trash can outlive the client. A protected folder must be empty.
-		const files = actions.filter((action) => action.do === "trash" && action.kind === "file").length;
+		const targets = actions.filter((action) => action.do === "trash" && action.kind === "file").map(({ id }) => id);
+		const files = targets.length;
 		const previous = state.about.get("sent") ?? null;
-		if (files) changes.push(...sent_counts(0, files));
+		if (files) changes.push(...sent_counts(0, files, targets));
 		state.save(changes);
 		return (outcomes) => {
 			const undo = [];
@@ -181,7 +182,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				else if (action.kind === "file") counted++;
 			}
 			if (counted < files) {
-				if (counted) undo.push(...sent_counts(0, counted, previous ?? []));
+				if (counted) undo.push(...sent_counts(0, counted, targets, previous ?? []));
 				else undo.push({ in: "about", id: "sent", row: previous });
 			}
 			state.save(undo);
@@ -443,7 +444,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			} else if (incomplete) outcomes.set(action, { job });
 			else if (job?.status === "succeeded") outcomes.set(action, { done: {} });
 			else if (action.do === "move") outcomes.set(action, { lost: true });
-			else outcomes.set(action, { again: true });
+			// A refused protected request started no job. Leave its other targets for a later sync.
+			else outcomes.set(action, { refused: "batch_refused" });
 		}
 		return outcomes;
 	}

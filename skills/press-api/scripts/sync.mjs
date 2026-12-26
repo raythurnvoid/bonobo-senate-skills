@@ -810,11 +810,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	const recent_sends = () => (state.about.get("sent") ?? []).filter(({ hour }) => hour > Date.now() - 24 * HOUR_MS);
 
-	function sent_counts(sends, deletes, hours = recent_sends()) {
+	function sent_counts(sends, deletes, targets = [], hours = recent_sends()) {
 		if (isAccepted || deletes + sends === 0) return [];
 		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-		const now = hours.find((each) => each.hour === hour) ?? { hour, deletes: 0, sends: 0 };
-		const row = { hour, deletes: now.deletes + deletes, sends: now.sends + sends };
+		// Leave counts saved by older clients alone. They have no target IDs.
+		const now = hours.find((each) => each.hour === hour && each.targets) ?? { deletes: 0, sends: 0, targets: [] };
+		const row = { hour, deletes: now.deletes + deletes, sends: now.sends + sends, targets: [...now.targets, ...targets] };
 		return [{ in: "about", id: "sent", row: [...hours.filter((each) => each !== now), row] }];
 	}
 
@@ -933,16 +934,21 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			if (isCloudOld) await follow_cloud();
 			const now = Date.now();
 			const tree = local_tree(place, looks, unsure, now);
+			const lastDay = { deletes: 0, sends: 0, targets: new Set(), olderDeletes: 0 };
+			for (const row of recent_sends()) {
+				lastDay.deletes += row.deletes;
+				lastDay.sends += row.sends;
+				if (row.targets) {
+					for (const id of row.targets) lastDay.targets.add(id);
+				} else lastDay.olderDeletes += row.deletes;
+			}
 			const input = {
 				base,
 				cloud,
 				...tree,
 				rootLost,
 				twoWay: settings.twoWay,
-				lastDay: {
-					deletes: recent_sends().reduce((sum, { deletes }) => sum + deletes, 0),
-					sends: recent_sends().reduce((sum, { sends }) => sum + sends, 0),
-				},
+				lastDay,
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
 				fetched,

@@ -99,7 +99,8 @@ function same_bytes(entry, cloudHash) {
  * - `caseSensitive`: "a.md" and "A.md" are two files on this disk.
  * - `conflict_name`: the name of a conflict copy, another one for each `attempt`. `park_name`: a free name.
  * - `rootLost`: the server says that the caller may not open the synced folder itself any more.
- * - `lastDay`: { deletes, sends }, files of the last 24 hours. `confirmed`: asks that the user accepted.
+ * - `lastDay`: counts of deletes and sends in the last 24 hours, with the file IDs submitted to Trash when known.
+ *   `confirmed`: asks that the user accepted.
  * - `fetched`: cloud bytes that were downloaded only to compare them.
  * - `inTrash`: the answers for "check-trash", by id. True only when the server said that the item is in the Trash or
  *   deleted for ever.
@@ -894,8 +895,9 @@ export function plan_sync(input) {
 		if (wish.go === "wait") {
 			waiting.push({ id, path });
 			// A new local folder can wait for sharing to end. An editor may replace the file before then.
-			if (expected.get(id) !== path) {
-				rowActions.push({ do: "settle", id, patch: { localPlace: place_here(entry), fileId: entry.fileId } });
+			const localPlace = place_here(entry);
+			if (!same_place(row.localPlace ?? row, localPlace)) {
+				rowActions.push({ do: "settle", id, patch: { localPlace, fileId: entry.fileId } });
 				continue;
 			}
 		}
@@ -1099,12 +1101,11 @@ export function plan_sync(input) {
 		}
 	}
 
-	// A lost drive or a wrong command can look like many deletes. Count the whole day, because a tool can
-	// delete a few files in each round.
-	let knownFiles = lastDay.deletes;
-	// A refused file still counts even while it waits to come back. A deleted file can still have an old row.
+	// A tool can delete a few files in each round. Count the whole day, but count a pending or restored file only once.
+	let knownFiles = lastDay.targets ? lastDay.targets.size + lastDay.olderDeletes : lastDay.deletes;
 	for (const row of base.values()) {
-		if (row.kind === "file" && ((row.here && !row.leaving) || standing(row.id) === "ready")) knownFiles++;
+		if (row.kind !== "file" || lastDay.targets?.has(row.id)) continue;
+		if ((row.here && !row.leaving) || standing(row.id) === "ready") knownFiles++;
 	}
 	const deletes = lastDay.deletes + trashedFiles;
 	const isMassDelete =

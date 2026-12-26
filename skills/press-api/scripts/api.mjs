@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.11";
+const VERSION = "1.13.12";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -81,6 +81,7 @@ Files:
                                   A file that you move into a skipped folder counts as deleted: in the cloud it goes to
                                   the Trash.
                                   A large Move or Trash job can finish after sync exits. The next sync picks up its result.
+                                  If one missing item blocks a Trash request, the other items wait for the next sync.
                                   The daily warning counts files sent to Trash even while the job is running.
                                   Sync asks first when you deleted more than 200 files in 24 hours, or more than half of
                                   10 or more files, and when it would send more than 100 files in 24 hours. --yes
