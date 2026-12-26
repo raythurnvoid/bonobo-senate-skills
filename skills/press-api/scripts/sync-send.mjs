@@ -407,22 +407,26 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 	 * Only Trash checks the paths again. A Move can finish in the background. Its count alone
 	 * cannot tell which items moved, and somebody else can change the paths at any time.
 	 */
-	async function finish_job({ jobId, isDone: isOver, refused = [] }, paths, outcomes, look_done) {
+	async function finish_job({ jobId, refused = [] }, paths, outcomes, look_done) {
 		let job = null;
-		for (let waited = 0; jobId && !isOver; waited += 1000) {
+		// A replay can say isDone even for a failed job.
+		for (let waited = 0; jobId; waited += 1000) {
 			job = await request("files/jobs/get", { jobId });
 			if (!RUNNING.includes(job?.status) || waited >= RESULT_MS) break;
 			await sleep(1000);
 		}
-		const isDone = look_done ? await look_done() : () => job?.status === "succeeded";
+		const incomplete = job && job.status !== "succeeded";
+		const isDone = look_done && (!incomplete || job.status === "partial") ? await look_done() : null;
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
 			if (error) {
 				const isRefused = action.do === "trash" || ["not_found", "conflict"].includes(error.errorCode);
-				outcomes.set(action, isRefused ? { refused: error.errorCode } : outcome_of(error));
-			} else if (isDone(action)) outcomes.set(action, { done: {} });
-			else if (action.do === "move") outcomes.set(action, job ? { moveJob: job } : { lost: true });
-			else if (RUNNING.includes(job?.status)) outcomes.set(action, { lost: true });
+				const outcome = isRefused ? { refused: error.errorCode } : outcome_of(error);
+				if (incomplete) outcome.job = job;
+				outcomes.set(action, outcome);
+			} else if (isDone ? isDone(action) : job?.status === "succeeded") outcomes.set(action, { done: {} });
+			else if (incomplete) outcomes.set(action, { job });
+			else if (action.do === "move") outcomes.set(action, { lost: true });
 			else outcomes.set(action, { again: true });
 		}
 		return outcomes;
@@ -430,7 +434,15 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 
 	async function move(actions) {
 		const outcomes = new Map();
-		const here = actions.filter((action) => check_here(action, cloud.get(action.id).kind, outcomes));
+		// In one job a selected folder covers its children. Move a child out in a separate request.
+		const selected = new Set(actions.map(({ id }) => id));
+		const here = actions.filter((action) => {
+			const item = cloud.get(action.id);
+			for (let id = item.parentId; id !== null; id = cloud.get(id).parentId) {
+				if (selected.has(id)) return false;
+			}
+			return check_here(action, item.kind, outcomes);
+		});
 		if (here.length === 0) return outcomes;
 		const { parentId } = here[0];
 		const folder = path_of(parentId);
@@ -460,15 +472,14 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			parentNodeId: folder === "/" ? "root" : (parentId ?? rootId),
 			kind: into ? "into" : "rename",
 		};
+		state.save([...paths.keys()].flatMap((action) => before_action(action, base, cloud)));
 		const result = await change("files/move", { from, to, moveIntent, onConflict: "error", requestId: randomUUID() });
 		if (result?.json?.errorCode === "conflict") {
 			for (const action of paths.keys()) outcomes.set(action, { refused: "conflict" });
 			return outcomes;
 		}
 		if (!result?.ok) return refuse(outcomes, paths, result);
-		// A replay can say isDone even for a failed job.
-		const { jobId, refused } = result.json;
-		return finish_job({ jobId, refused }, paths, outcomes);
+		return finish_job(result.json, paths, outcomes);
 	}
 
 	async function trash(actions) {

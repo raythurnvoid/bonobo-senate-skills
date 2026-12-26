@@ -307,6 +307,7 @@ export function plan_sync(input) {
 	const held = new Set();
 	// The ones that stay on hold until the user changes the skipped names.
 	const leftAlone = new Set();
+	const skippedHere = new Set();
 	for (const [id, entry] of at) {
 		// It was found again at another place, but a link has its old one. In two-way that could be sent as a move. In
 		// one-way nothing is sent, and a file whose access is lost must not stay because of the link.
@@ -323,6 +324,7 @@ export function plan_sync(input) {
 		const parentId = (row.localPlace ?? row).parentId;
 		// The user can rename a file to a skipped name. In two-way that must not count as a delete.
 		const isSkipped = twoWay && row.fileId != null && input.skippedFileIds?.has(row.fileId);
+		if (isSkipped || skippedHere.has(parentId)) skippedHere.add(row.id);
 		if (isSkipped && !row.skipped) notes.push({ why: "skipped", id: row.id });
 		if (isSkipped || leftAlone.has(parentId)) leftAlone.add(row.id);
 		if (isSkipped || held.has(parentId) || (expected.has(row.id) && is_unsure(expected.get(row.id)))) held.add(row.id);
@@ -463,7 +465,7 @@ export function plan_sync(input) {
 	if (twoWay) {
 		for (const row of missing) {
 			const { id } = row;
-			if (at.has(id)) continue;
+			if (at.has(id) || skippedHere.has(id)) continue;
 			// A stop can leave the child marked present after its parent was marked absent.
 			// A folder that the scan skipped may still be here, with edits inside.
 			if (
@@ -1323,6 +1325,11 @@ export function before_action(action, base, cloud, bytes) {
 	// Save the file id too. A program can have replaced the file since the last sync, and after a stop only
 	// this id finds the file at its new path.
 	const fileId = action.fileId ?? row.fileId;
+	if (action.do === "move") {
+		// An editor can replace this file before the next sync. Its old name may already hold a new file.
+		const localPlace = { parentId: action.parentId, name: action.name };
+		return [{ in: "base", id: row.id, row: { ...row, fileId, localPlace } }];
+	}
 	if (action.do === "park") {
 		const localPlace = { parentId: null, name: action.to, parked: true };
 		return [{ in: "base", id: row.id, row: { ...row, fileId, leaving: true, localPlace } }];
