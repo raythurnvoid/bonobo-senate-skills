@@ -296,19 +296,54 @@ export function plan_sync(input) {
 		}
 		find_moved_folders();
 	}
-	// Hard links share a disk ID. After all folders are matched, prefer the link that still needs a match.
+	// Hard links share a disk ID. Match unchanged names first, after all folders are known.
+	const held = new Set();
+	const movedFiles = new Map();
+	for (const row of missing) {
+		if (row.kind !== "file" || !byFileId.has(row.fileId)) continue;
+		if (!movedFiles.has(row.fileId)) movedFiles.set(row.fileId, { rows: [], entries: [] });
+		movedFiles.get(row.fileId).rows.push(row);
+	}
 	for (const entry of local) {
-		if (entry.kind === "file" && entry.fileId != null && !owner.has(entry.path)) byFileId.set(entry.fileId, entry);
+		if (!owner.has(entry.path)) movedFiles.get(entry.fileId)?.entries.push(entry);
+	}
+	for (const { rows, entries } of movedFiles.values()) {
+		if (!entries.length) continue;
+		if (entries.length === 1 && rows.length === 1) {
+			match(rows[0], entries[0]);
+			continue;
+		}
+		const byName = new Map();
+		for (const entry of entries) {
+			const name = fold(name_of(entry.path));
+			byName.set(name, byName.has(name) ? null : entry);
+		}
+		const byEntry = new Map();
+		for (const row of rows) {
+			const entry = byName.get(fold(name_of((row.localPlace ?? row).name)));
+			if (entry) byEntry.set(entry, byEntry.has(entry) ? null : row);
+		}
+		for (const [entry, row] of byEntry) if (row) match(row, entry);
+		const left = entries.filter((entry) => !owner.has(entry.path));
+		const lost = rows.filter((row) => !at.has(row.id));
+		if (left.length === 1 && lost.length === 1) match(lost[0], left[0]);
+		else if (twoWay && left.length && lost.length && lost.every((row) => !gone_as(row.id))) {
+			// Several names changed together. Do not send a guessed move or delete.
+			for (const row of lost) held.add(row.id);
+			for (const entry of left) {
+				unsure.add(fold(entry.path));
+				waiting.push({ path: entry.path });
+			}
+		}
 	}
 	for (const row of missing) {
-		if (row.kind !== "file" || at.has(row.id)) continue;
+		if (row.kind !== "file" || at.has(row.id) || held.has(row.id)) continue;
 		const entry = find_moved(row);
 		if (entry) match(row, entry);
 	}
 
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
 	// that somebody is writing, or a file that is missing for the first time.
-	const held = new Set();
 	// The ones that stay on hold until the user changes the skipped names.
 	const leftAlone = new Set();
 	const skippedHere = new Set();
@@ -458,7 +493,7 @@ export function plan_sync(input) {
 	for (const row of base.values()) {
 		const id = row.fileId == null ? undefined : idOfFile.get(row.fileId);
 		const isOld = id !== undefined && id !== row.id && at.get(row.id)?.fileId !== row.fileId;
-		if (isOld && row.here && !lostCopies.has(row.id))
+		if (isOld && row.here && !held.has(row.id) && !lostCopies.has(row.id))
 			rowActions.push({ do: "settle", id: row.id, patch: { fileId: null } });
 	}
 
@@ -904,7 +939,7 @@ export function plan_sync(input) {
 		if (wish.go === "wait") {
 			waiting.push({ id, path });
 			const localPlace = place_here(entry);
-			if (!same_place(row.localPlace ?? row, localPlace)) {
+			if (entry.kind === "file" && !same_place(row.localPlace ?? row, localPlace)) {
 				rowActions.push({ do: "settle", id, patch: { localPlace, fileId: entry.fileId } });
 				continue;
 			}
@@ -1157,8 +1192,9 @@ export function plan_sync(input) {
 		} else if (state !== "ready") {
 			continue;
 		} else if (other !== undefined) {
-			// A file that is new on both sides is handled with the cloud item above.
-			if (standing(other) !== "ready" || at.has(other)) notes.push({ why: "name-taken", path });
+			// A refused delete can name a different local path. Explain the new file at the cloud name too.
+			if (standing(other) !== "ready" || at.has(other) || base.get(other)?.localPlace)
+				notes.push({ why: "name-taken", path });
 		} else if (!can_send(entry)) {
 			notes.push({ why: entry.badName ?? entry.problem, path });
 		} else {
@@ -1176,6 +1212,10 @@ export function plan_sync(input) {
 	const isMany = saves.length + newFiles > 0 && sentFiles > MANY_SENDS_FILES && !confirmed.has("many-sends");
 	if (isMany) asks.push({ ask: "many-sends", files: sentFiles });
 	for (const action of [...saves, ...newItems]) {
+		// If a save has to wait, a later rename still needs the ID of the editor's replacement file.
+		if (action.do === "save" && (isMany || is_left(action)) && base.get(action.id).fileId !== action.fileId) {
+			rowActions.push({ do: "settle", id: action.id, patch: { fileId: action.fileId } });
+		}
 		if (isMany) waiting.push({ id: action.id, path: action.path, ask: "many-sends" });
 		else cloudActions.push(action);
 	}

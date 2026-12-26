@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.14";
+const VERSION = "1.13.15";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -80,6 +80,8 @@ Files:
                                   that the workspace does not take. The report names each one.
                                   A file that you move into a skipped folder counts as deleted: in the cloud it goes to
                                   the Trash.
+                                  Hard links are names for the same file on disk. If you rename several at once and
+                                  sync cannot tell them apart, put the original names back and sync one rename at a time.
                                   A large Move or Trash job can finish after sync exits. The next sync picks up its result.
                                   If one missing item blocks a Trash request, the other items wait for the next sync.
                                   The daily warning counts files sent to Trash even while the job is running.
