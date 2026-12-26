@@ -404,8 +404,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 	}
 
 	/**
-	 * Wait for the job of a move or a delete, and give each action its outcome. `look_done` looks which ones are done:
-	 * a job can stop in the middle, and its list of refused items has only the first ones.
+	 * Only Trash checks the paths again. A Move can finish in the background. Its count alone
+	 * cannot tell which items moved, and somebody else can change the paths at any time.
 	 */
 	async function finish_job({ jobId, isDone: isOver, refused = [] }, paths, outcomes, look_done) {
 		let job = null;
@@ -414,15 +414,15 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			if (!RUNNING.includes(job?.status) || waited >= RESULT_MS) break;
 			await sleep(1000);
 		}
-		const isDone = await look_done(job);
+		const isDone = look_done ? await look_done() : () => job?.status === "succeeded";
 		for (const [action, path] of paths) {
 			const error = [...refused, ...(job?.refused ?? [])].find((each) => each.path === path);
 			if (error) {
 				const isRefused = action.do === "trash" || ["not_found", "conflict"].includes(error.errorCode);
 				outcomes.set(action, isRefused ? { refused: error.errorCode } : outcome_of(error));
 			} else if (isDone(action)) outcomes.set(action, { done: {} });
+			else if (action.do === "move") outcomes.set(action, job ? { moveJob: job } : { lost: true });
 			else if (RUNNING.includes(job?.status)) outcomes.set(action, { lost: true });
-			else if (action.do === "move") outcomes.set(action, { refused: "move_unconfirmed" });
 			else outcomes.set(action, { again: true });
 		}
 		return outcomes;
@@ -466,16 +466,9 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			return outcomes;
 		}
 		if (!result?.ok) return refuse(outcomes, paths, result);
-		// A replay can say isDone even for a failed job. Read the result before trusting a matching path.
+		// A replay can say isDone even for a failed job.
 		const { jobId, refused } = result.json;
-		return finish_job({ jobId, refused }, paths, outcomes, async (job) => {
-			if (job?.status === "failed" || (["canceled", "timed_out"].includes(job?.status) && !job.progress?.completed)) {
-				return () => false;
-			}
-			const after = await look([...paths.keys()].map(new_path).concat(folder === "/" ? [] : [folder]));
-			const sameParent = folder === "/" || after.get(folder)?.nodeId === moveIntent.parentNodeId;
-			return (action) => sameParent && after.get(new_path(action))?.nodeId === action.id;
-		});
+		return finish_job({ jobId, refused }, paths, outcomes);
 	}
 
 	async function trash(actions) {

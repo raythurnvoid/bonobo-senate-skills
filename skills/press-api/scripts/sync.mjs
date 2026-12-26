@@ -170,6 +170,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	const downloads = new Map();
 	// Items and paths that this round leaves alone, with the note for the report.
 	const left = new Map();
+	// Leave these items for the next sync. Report what their job knows once for the whole group.
+	const moveJobs = new Map();
 	// The notes for files that are stuck in `tmp/`.
 	let leftovers = [];
 	const changedCounts = new Map();
@@ -718,7 +720,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * This action must wait for the next round.
 	 */
 	const is_left = (action) =>
-		left.has(key_of(action)) || (noLoads !== null && needs_bytes(action)) || is_stopped(action);
+		left.has(key_of(action)) ||
+		moveJobs.has(action.id) ||
+		(noLoads !== null && needs_bytes(action)) ||
+		is_stopped(action);
 
 	/**
 	 * The action did nothing, because the disk is not as the plan saw it, or a program holds the file.
@@ -835,6 +840,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 					state.save([...sent_change(action), ...after_action(action, done, base, cloud)]);
 					sent++;
 					count_action(action);
+				} else if (outcome.moveJob) {
+					const { status, progress } = outcome.moveJob;
+					moveJobs.set(action.id, outcome.moveJob);
+					if (["failed", "canceled", "timed_out"].includes(status) && !progress?.completed) {
+						left.set(action.id, { why: "not-sent", path: where, code: status });
+					}
 				} else if (error && ["changed", "busy"].includes(error.code)) {
 					put_off(action, error);
 					isRight = false;
@@ -965,6 +976,20 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)]);
 		report.waiting = waiting;
 		const messages = [];
+		for (const { status, progress, errorMessage } of new Set(moveJobs.values())) {
+			const completed = progress?.completed ?? 0;
+			if (completed) {
+				report.actions.move = (report.actions.move ?? 0) + completed;
+				sent += completed;
+			}
+			if (status === "failed") messages.push("Move failed.");
+			else if (status === "canceled") messages.push("Move canceled.");
+			else if (status === "timed_out") messages.push("Move timed out.");
+			else if (status === "partial") messages.push("Move finished in part.");
+			else messages.push("Move is still running in Bonobo Senate.");
+			if (progress?.total != null) messages.push(completed + " of " + progress.total + " items moved.");
+			if (errorMessage) messages.push(errorMessage);
+		}
 		for (const note of report.notes) {
 			if (note.why === "folder-not-empty") {
 				messages.push(
@@ -1050,7 +1075,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		if (!rootLost) await read_cloud();
 		await read_local();
 		await recover();
-		const { notes, local, waiting: unsent, asks } = await run_plans();
+		const { notes, local, waiting: pending, asks } = await run_plans();
+		const unsent = pending.filter(({ id }) => !moveJobs.has(id));
 		await recover();
 		// A refused change does not wait: the next sync cannot send it either.
 		let refused = 0;
@@ -1075,7 +1101,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				`Items that are still in ${destination}: ${fs.readdirSync(destination).length}.`;
 			throw failure("files/stat", "permission_denied", message, 403);
 		}
-		report.status = report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
+		report.status = moveJobs.size || report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
 		return { report, exitCode: report.status === "complete" ? 0 : 1 };
 	} catch (cause) {
 		add_notes([]);
