@@ -309,6 +309,17 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				const message = what + " is not the one that was synced here before. Nothing was changed.";
 				throw problem("other_source", message + help);
 			}
+			// Older two-way syncs recorded new uploads and downloads alike. A name cannot tell them apart.
+			if (isTwoWay) {
+				for (const row of state.base.values()) {
+					if (row.kind !== "file" || !row.here || row.own !== undefined) continue;
+					throw problem(
+						"unknown_origin",
+						"An older sync did not record which files are yours. Keep this folder and its state untouched. " +
+							"Use a new empty folder. Compare the contents and recover only work you know is yours.",
+					);
+				}
+			}
 			if (rootError) await check_locked(rootError, identity.rootId);
 			else if (state.about.has("locked")) state.save([{ in: "about", id: "locked", row: null }]);
 			mark_skipped();

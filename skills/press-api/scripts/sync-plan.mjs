@@ -803,7 +803,7 @@ export function plan_sync(input) {
 			// The file of another item is under this copy. Forget that it was here, and it comes back.
 			if (other !== undefined) rowActions.push({ do: "settle", id: other, patch: notHere });
 			else {
-				const what = is_changed(id, copy) ? "to-safety" : "remove";
+				const what = is_changed(id, copy) || (input.rootLost && row.own) ? "to-safety" : "remove";
 				diskActions.push({ do: what, path: copy.path, ...must_find(copy) });
 			}
 			continue;
@@ -868,7 +868,7 @@ export function plan_sync(input) {
 
 		if (row.writing) {
 			const { version, hash } = row.writing;
-			const written = { version, cloudHash: hash, localHash: hash, fileId: entry.fileId, leaving: false };
+			const written = { version, cloudHash: hash, localHash: hash, fileId: entry.fileId, leaving: false, own: false };
 			const patch = entry.hash === hash ? { ...written, writing: null } : { writing: null };
 			rowActions.push({ do: "settle", id, patch });
 			continue;
@@ -926,7 +926,7 @@ export function plan_sync(input) {
 					diskActions.push({ do: "fetch", id, path, version: item.version });
 				} else if (row.sending != null && row.sending === bytes.hash) {
 					// Sync stopped after its own save. The cloud has our earlier bytes, so this is no conflict.
-					const patch = { version: item.version, cloudHash: bytes.hash, localHash: bytes.hash, sending: null };
+					const patch = { version: item.version, cloudHash: bytes.hash, localHash: bytes.hash, sending: null, own: true };
 					rowActions.push({ do: "settle", id, patch });
 				} else if (same_bytes(entry, bytes.hash)) {
 					const { hash: localHash, fileId } = entry;
@@ -1277,7 +1277,7 @@ export function before_action(action, base, cloud, bytes) {
 	if (action.do === "make-folder" || (action.do === "write" && action.expect === null)) {
 		const { id, kind, parentId, name } = cloud.get(action.id);
 		const unknown = { version: null, cloudHash: null, localHash: null, fileId: bytes?.fileId ?? null };
-		const place = { id, kind, parentId, name, ...unknown, ...placed };
+		const place = { id, kind, parentId, name, ...unknown, ...placed, own: false };
 		return [{ in: "base", id, row: { ...place, leaving: true, writing: bytes ?? null } }];
 	}
 	if (!row) return [];
@@ -1344,7 +1344,7 @@ export function after_action(action, done, base, cloud) {
 			const { kind, parentId, name } = item;
 			const isNew = action.expect === null || action.instead !== undefined;
 			const written = isNew
-				? { id, kind, parentId, name, ...bytes, ...placed }
+				? { id, kind, parentId, name, ...bytes, ...placed, own: false }
 				: { ...row, ...bytes, leaving: false, writing: null, sending: null, own: false };
 			const old = action.instead === undefined ? [] : [forget(action.instead)];
 			return [...old, base_row(written), cloud_row({ ...item, version: done.version })];
@@ -1363,7 +1363,7 @@ export function after_action(action, done, base, cloud) {
 		case "save": {
 			// A program can have replaced the file, and the user can rename it before the next plan.
 			const bytes = { version: done.version, cloudHash: done.hash, localHash: action.hash, fileId: action.fileId };
-			return [base_row({ ...row, ...bytes, sending: null }), cloud_row({ ...item, version: done.version })];
+			return [base_row({ ...row, ...bytes, sending: null, own: true }), cloud_row({ ...item, version: done.version })];
 		}
 		case "send-new":
 		case "send-folder": {

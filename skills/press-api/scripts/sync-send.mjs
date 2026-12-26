@@ -275,7 +275,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		const ids = new Set();
 		const links = stages.map(({ path, stageId, uploadUrl, headers }, index) => {
 			if (
-				path !== bodies[index].path ||
+				typeof path !== "string" ||
+				path.toLowerCase() !== bodies[index].path.toLowerCase() ||
 				typeof stageId !== "string" ||
 				!stageId ||
 				ids.has(stageId) ||
@@ -302,14 +303,22 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				const file = answer?.json?.published;
 				if (!answer?.ok) {
 					outcomes.set(action, answer ? outcome_of(answer.json ?? {}) : { lost: true });
-				} else if (file?.path !== paths.get(action) || !file.nodeId || !file.revision) {
+				} else if (file?.path !== stages[index].path || !file.nodeId || !file.revision) {
 					outcomes.set(action, { lost: true });
 				} else {
 					published.set(action, file);
 				}
 			}
 		}
-		await Promise.all(Array.from({ length: UPLOADS }, work));
+		const workers = await Promise.allSettled(
+			Array.from({ length: UPLOADS }, () =>
+				work().catch((error) => {
+					queue.length = 0;
+					throw error;
+				}),
+			),
+		);
+		for (const worker of workers) if (worker.status === "rejected") throw worker.reason;
 
 		const saved = await look([...published.values()].map(({ path }) => path));
 		for (const [action, file] of published) {

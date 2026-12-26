@@ -63,9 +63,9 @@ Files:
                                   except for files that you renamed or moved there.
                                   A restricted folder in the Trash also stops sending. Restore it and open it for
                                   everyone, or delete it for ever. Restoring is safer: nobody can undo a delete for ever.
-                                  Plugins and service accounts can still read what you send. For example, a plugin gets
-                                  a folder while an upload into it runs: it can read that file. Or you delete a
-                                  restricted folder for ever while a changed copy of its file still waits here: the
+                                  Private uploads check sharing again before publishing. Plugins and service accounts
+                                  with workspace access can still read saved files. If you delete a restricted folder
+                                  for ever while a changed copy of its file still waits here, the
                                   copy can go into an open folder, and a plugin with the whole workspace can read it.
                                   Text files are .md .txt .log .html .htm .json .jsonc .yaml .yml .toml .ini .csv .tsv
                                   .css .js .cjs .mjs .jsx .ts .tsx .sh .sql. Every other file, for example a PDF, an
