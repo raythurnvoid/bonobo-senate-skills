@@ -240,7 +240,13 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			if (answer && item?.nodeId === answer.nodeId && item.revision === answer.revision) {
 				const { hash } = texts.get(action);
 				outcomes.set(action, {
-					done: { id: item.nodeId, version: item.contentVersion, revision: item.revision, hash },
+					done: {
+						id: item.nodeId,
+						version: item.contentVersion,
+						revision: item.revision,
+						syncedPath: answer.path,
+						hash,
+					},
 				});
 			} else {
 				outcomes.set(action, error ? outcome_of(error) : { lost: true });
@@ -332,7 +338,13 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				item.contentVersion
 			) {
 				outcomes.set(action, {
-					done: { id: item.nodeId, version: item.contentVersion, revision: item.revision, hash: action.hash },
+					done: {
+						id: item.nodeId,
+						version: item.contentVersion,
+						revision: item.revision,
+						syncedPath: file.path,
+						hash: action.hash,
+					},
 				});
 			} else {
 				outcomes.set(action, { lost: true });
@@ -447,30 +459,6 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		});
 	}
 
-	/**
-	 * True when everything in this folder is as the user saw it here. A new file of somebody else must not go to the Trash.
-	 */
-	async function is_known_folder(id) {
-		const known = new Map([[id, true]]);
-		function is_inside(each) {
-			if (!known.has(each)) known.set(each, cloud.has(each) && is_inside(cloud.get(each).parentId));
-			return known.get(each);
-		}
-		for (let cursor = null, isDone = false; !isDone;) {
-			const page = await request("files/list", { path: path_of(id), recursive: true, limit: 100, cursor });
-			if (!Array.isArray(page?.items) || (!page.isDone && !page.cursor)) {
-				throw failure("files/list", "invalid_response", "Incomplete folder listing.");
-			}
-			for (const { nodeId, parentNodeId, name, kind, locked, contentVersion } of page.items) {
-				const item = cloud.get(nodeId);
-				const isSame = item?.parentId === parentNodeId && item.name === name && is_inside(nodeId);
-				if (!isSame || locked || (kind === "file" && item.version !== contentVersion)) return false;
-			}
-			({ cursor, isDone } = page);
-		}
-		return true;
-	}
-
 	async function trash(actions) {
 		const outcomes = new Map();
 		const now = await look(actions.map(({ id }) => path_of(id)));
@@ -489,20 +477,28 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 				outcomes.set(action, { refused: "target_changed" });
 			} else if (
 				kind === "file" &&
-				(!row.revision || row.revision !== item.revision || row.version !== version || item.contentVersion !== version)
+				(!row.revision ||
+					!row.syncedPath ||
+					(row.syncedPath === path_of(id) && row.revision !== item.revision) ||
+					row.version !== version ||
+					item.contentVersion !== version)
 			) {
 				outcomes.set(action, { refused: row.revision ? "target_changed" : "missing_revision" });
-			} else if (kind === "folder" && !(await is_known_folder(id))) {
-				outcomes.set(action, { again: true });
 			} else paths.set(action, path_of(id));
 		}
 		if (paths.size === 0) return outcomes;
 
-		const targets = [...paths].map(([{ id, kind }, path]) => ({
-			path,
-			nodeId: id,
-			...(kind === "file" ? { expectedRevision: base.get(id).revision } : {}),
-		}));
+		const targets = [...paths].map(([{ id, kind }, path]) => {
+			// An earlier server rejects this field instead of moving a whole tree to Trash.
+			if (kind === "folder") return { path, nodeId: id, emptyOnly: true };
+			const { revision, syncedPath } = base.get(id);
+			return {
+				path,
+				nodeId: id,
+				expectedRevision: revision,
+				...(syncedPath === path ? {} : { revisionPath: syncedPath }),
+			};
+		});
 		const end = begin([...paths.keys()]);
 		const result = await change("files/delete", { paths: targets, requestId: randomUUID() });
 		if (["invalid_input", "update_required", "conflict"].includes(result?.json?.errorCode)) {

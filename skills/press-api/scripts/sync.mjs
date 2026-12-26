@@ -51,6 +51,7 @@ const LOCKED_MS = 15 * 60_000;
 
 // These notes can go away by themselves. The round is not complete while there is one.
 const WAITING = [
+	"folder-not-empty",
 	"pending",
 	"busy",
 	"changed",
@@ -312,7 +313,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			// Older two-way syncs recorded new uploads and downloads alike. A name cannot tell them apart.
 			if (isTwoWay) {
 				for (const row of state.base.values()) {
-					if (row.kind !== "file" || !row.here || (row.syncedPath && row.own !== undefined)) continue;
+					if (row.kind !== "file" || !row.here || (row.syncedPath?.startsWith("/") && row.own !== undefined)) continue;
 					throw problem(
 						"unknown_origin",
 						"An older sync did not record which files are yours. Keep this folder and its state untouched. " +
@@ -669,7 +670,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
-						downloads.set(action.id, { ...saved, version: link.contentVersion, revision: link.revision });
+						const syncedPath = (source === "/" ? "/" : source + "/") + cloud_path(action.id);
+						downloads.set(action.id, { ...saved, version: link.contentVersion, revision: link.revision, syncedPath });
 						report.bytes += saved.size;
 					} catch (cause) {
 						// Four downloads can wait at the same time. Count this time once.
@@ -739,8 +741,8 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const { base, cloud, looks } = state;
 		const { id } = action;
 		if (action.do === "fetch") {
-			const { version, hash, revision } = downloads.get(id);
-			fetched.set(id, { version, hash, revision });
+			const { version, hash, revision, syncedPath } = downloads.get(id);
+			fetched.set(id, { version, hash, revision, syncedPath });
 			drop_download(id);
 			state.save(after_action(action, { version, hash }, base, cloud));
 			count_action(action);
@@ -840,7 +842,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				} else if (stop) {
 					stops.set(stop, { code, reason: outcome.reason });
 				} else if (refused) {
-					const why = ["upload", "trash"].includes(send_kind(action)) ? "not-sent" : "refused";
+					const why =
+						refused === "not_empty"
+							? "folder-not-empty"
+							: ["upload", "trash"].includes(send_kind(action))
+								? "not-sent"
+								: "refused";
 					left.set(key_of(action), { why, path: where, code: refused });
 				} else if (outcome.busy) {
 					busy.push([key_of(action), { why: "cloud-busy", path: where, code: outcome.busy }]);
@@ -906,6 +913,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	async function run_plans() {
 		const { base, cloud, looks } = state;
 		const asked = state.about.get("asks") ?? [];
+		const online = new Map();
 		for (;;) {
 			if (isCloudOld) await follow_cloud();
 			const now = Date.now();
@@ -937,7 +945,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				state.save([{ in: "about", id: "sent", row: null }]);
 				plan = plan_sync({ ...input, lastDay: { deletes: 0, sends: 0 }, confirmed });
 			}
-			if (plan.actions.length === 0) return { ...plan, ...tree };
+			if (plan.actions.length === 0) return { ...plan, ...tree, notes: [...plan.notes, ...online.values()] };
+			for (const note of plan.notes) {
+				if (note.why === "folder-not-empty") online.set(note.id, note);
+			}
 			if (!(await run_all(plan.actions))) await read_local();
 		}
 	}
@@ -950,6 +961,14 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)]);
 		report.waiting = waiting;
 		const messages = [];
+		for (const note of report.notes) {
+			if (note.why === "folder-not-empty") {
+				messages.push(
+					note.path +
+						" is still online because it contains items. Review it in Bonobo Senate. Missing local copies can come back through normal downloads.",
+				);
+			}
+		}
 		const all = stops.get("all");
 		if (all?.code === "shared") {
 			const why = SHARED[all.reason] ?? SHARED.shared_folder;
@@ -1034,7 +1053,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		for (const { id, path: file, ask } of unsent) {
 			const note = left.get(id ?? file);
 			if (!note) notes.push({ why: ask ? "waits-for-yes" : "not-sent", id, path: file });
-			else if (note.why === "refused") refused++;
+			else if (note.why === "refused" || note.why === "folder-not-empty") refused++;
 		}
 
 		const waiting = local

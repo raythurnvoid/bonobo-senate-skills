@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.3";
+const VERSION = "1.13.4";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -58,6 +58,8 @@ Files:
                                   this folder, and a one-way folder never becomes two-way. It needs a personal key with
                                   files:write, and a workspace of your personal organization.
                                   A delete needs the original ID and saved file revision. A changed target stays.
+                                  Only empty folders go to Trash. A folder with items stays online for review in
+                                  Bonobo Senate. Missing local copies can come back through normal downloads.
                                   If an older sync cannot tell which files you made, keep the folder and its state.
                                   Sync to a new empty folder. Compare contents and recover only work you know is yours.
                                   It sends only while no other person can open the workspace. One public link, one

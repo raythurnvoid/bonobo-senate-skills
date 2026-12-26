@@ -195,7 +195,9 @@ Make folders, like `mkdir -p`.
 Move files and folders to Trash, like `rm -r` with several paths.
 
 - Send `{ paths, requestId, unsharedOnly? }` with 1 to 200 distinct absolute paths other than `/`. Ordinary deletes use strings. Split a longer list across calls. `requestId` works like in `move`.
-- For `unsharedOnly: true`, each entry in `paths` must be `{ path, nodeId, expectedRevision }` for a file or `{ path, nodeId }` for a folder. Save these values when syncing. Never use a new lookup by name to authorize an old delete. Send a folder separately from its descendants. Check the contents before sending a folder.
+- For `unsharedOnly: true`, use `{ path, nodeId, expectedRevision }` for a file. Keep its exact revision and absolute path when syncing. After a move, send the current path in `path` and the saved path in `revisionPath`. The server compares the same file at its current location. It never opens the earlier path.
+- Only an empty folder can go to Trash this way. Send `{ path, nodeId, emptyOnly: true }`. An earlier server rejects this field. Do not retry without it or send the children separately. Even with force, `not_empty` leaves the whole folder online. Review it in Bonobo Senate. Missing local copies can come back through normal downloads.
+- For example, removing a local folder that contains `notes.md` keeps both online. Two-way sync reports a partial result. If you mean to remove the whole folder, review it and use Trash in Bonobo Senate. Removing just `notes.md` can still move that file to Trash.
 - A protected delete can return 409 `update_required` for an old client or `conflict` if a target changed. A server that expects strings rejects the objects. Stop in all three cases. Never retry with fewer checks. Keep the same conditions for a lost reply.
 - A key bound to a service account deletes only what the account itself may change.
 - Ordinary requests move what they can and refuse each bad path alone. A protected request with a missing, locked or shared target starts no job. Later refusals can leave a job partly done. `restore` and the app Trash bring items back.
