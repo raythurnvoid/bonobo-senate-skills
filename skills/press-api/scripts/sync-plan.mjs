@@ -464,7 +464,13 @@ export function plan_sync(input) {
 		for (const row of missing) {
 			const { id } = row;
 			if (at.has(id)) continue;
-			if (cutOff.has((row.localPlace ?? row).parentId) || (row.kind === "folder" && comes_back(row))) {
+			// A stop can leave the child marked present after its parent was marked absent.
+			// A folder that the scan skipped may still be here, with edits inside.
+			if (
+				cutOff.has(id) ||
+				cutOff.has((row.localPlace ?? row).parentId) ||
+				(row.kind === "folder" && !held.has(id) && comes_back(row))
+			) {
 				cutOff.add(id);
 				// A skipped or pending child misses the normal restore below. Remember its absence now.
 				if (held.has(id) || standing(id) !== "ready") rowActions.push({ do: "settle", id, patch: notHere });
