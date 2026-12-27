@@ -4,6 +4,21 @@ Use the [route index](route-index.md) for scopes and caller kinds, and [auth](au
 
 Public reads select saved files for every caller, including short grants. Pending creates are missing until Save. Pending moves, replacements, and deletes do not change the saved path or content. Bash remains pending-aware.
 
+## Sync and restart
+
+Run the same command again when you want to sync. Each command runs once. Use Node 22.13 or later with SQLite. Use a disk with stable file IDs, such as NTFS, for two-way sync.
+
+- Use `sync /notes --to ./notes` to follow a folder. One-way sync only downloads. A missing child can come back. For two-way sync start with `sync /notes --to ./notes --two-way` and an empty local folder.
+- Use `sync /notes/a.md --to ./a.md --two-way` to follow just one existing online file. Give the full local file name. Choose a new path outside other syncs. You can use another local name. Siblings stay out. An editor can replace the file when saving. An online replacement with a different ID stops the round. Check the original file before you start again.
+- Two-way sync needs a personal key with list, download and write access. Writes need a private workspace in your personal organization. Sync checks permissions when sending. Downloads can still work when a change is refused. The first run sets the mode. Leave out `--two-way` for one-way sync.
+- Two-way sync sends edits to editable text files. Save nonempty UTF-8 text up to 900,000 bytes. It cannot update a stored file such as a PDF. If both copies change, check the report. For a selected file, the online version takes the local name and your edit goes to `<local path>.bonobo-sync/safety`. Inside a folder, a conflict copy can also sync under a new name.
+- Removing the selected local file or folder ends that sync when the client sees it missing. A different folder at the same path also stops it. The online item and its contents stay. Putting the old selection back or using `--yes` does not restart it. A file replaced between runs looks like a save.
+- Inside a two-way folder, removing a child sends it to Trash. This includes the last child. Removing a nested folder sends known, unchanged children first and empty folders last. Another person's new or edited file can bring its folder back. Review partial results and run again. A large Move or Trash job can continue after the command exits.
+- Only run sync while the disk is available. To remove the whole selection, stop scheduled runs and let the current round finish first. A recursive removal can pause while the selected folder still exists. That can look like ordinary child deletes. A job already sent can still finish.
+- To start again, keep the old state and any unsent files. Rename the sibling `.bonobo-sync` folder, or pick a different destination. Run the first command again with an empty folder or an unused file path. Compare the old files and `safety` before copying your edits back. A fresh sync has no record of them.
+
+See `help` for skipped names, the daily warnings and what happens when you lose access.
+
 ## Change a text file safely
 
 Read the file, change it on your computer, and write it back only if nobody saved it in between. The helper CLI is [api.mjs](../scripts/api.mjs).
@@ -196,8 +211,8 @@ Move files and folders to Trash, like `rm -r` with several paths.
 
 - Send `{ paths, requestId, unsharedOnly? }` with 1 to 200 distinct absolute paths other than `/`. Ordinary deletes use strings. Split a longer list across calls. `requestId` works like in `move`.
 - For `unsharedOnly: true`, use `{ path, nodeId, expectedRevision }` for a file. Keep its exact revision and absolute path when syncing. After a move, send the current path in `path` and the saved path in `revisionPath`. The server compares the same file at its current location. It never opens the earlier path.
-- Only an empty folder can go to Trash this way. Send `{ path, nodeId, emptyOnly: true }`. An earlier server rejects this field. Do not retry without it or send the children separately. Even with force, `not_empty` leaves the whole folder online. Review it in Bonobo Senate. Missing local copies can come back through normal downloads.
-- For example, removing a local folder that contains `notes.md` keeps both online. Two-way sync reports a partial result. If you mean to remove the whole folder, review it and use Trash in Bonobo Senate. Removing just `notes.md` can still move that file to Trash.
+- Only an empty folder can go to Trash this way. Send `{ path, nodeId, emptyOnly: true }`. An earlier server rejects this field. Never retry without the check. Even with force, `not_empty` leaves the folder and its remaining items online. Never turn a refusal into a list of child deletes.
+- For a missing folder inside a two-way sync, each missing child needs its own saved identity and checks. Send only those independent removals. Check again before sending the empty folder. See [sync and restart](#sync-and-restart).
 - A protected delete can return 409 `update_required` for an old client or `conflict` if a target changed. A server that expects strings rejects the objects. Stop in all three cases. Never retry with fewer checks. Keep all conditions on any retry.
 - A key bound to a service account deletes only what the account itself may change.
 - Ordinary requests move what they can and refuse each bad path alone. A protected request with a missing, locked or shared target starts no job. Later refusals can leave a job partly done. `restore` and the app Trash bring items back.

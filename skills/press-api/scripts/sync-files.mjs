@@ -203,7 +203,7 @@ function is_below(file, folders) {
  * `unsure` are the paths that nobody can be sure about: links, and files and folders that cannot be read.
  * `skippedFileIds` are the ids of the skipped files, because a synced file can get a skipped name here.
  */
-export async function scan_folder(root, looks, now, skipped) {
+export async function scan_folder(root, looks, now, skipped, selectedFile) {
 	directory(root);
 	const rootDevice = big_stat(root).dev;
 	const found = new Map();
@@ -216,7 +216,9 @@ export async function scan_folder(root, looks, now, skipped) {
 	for (const folder of folders) {
 		let entries;
 		try {
-			entries = await fs.promises.readdir(path.join(root, folder), { withFileTypes: true });
+			entries = selectedFile
+				? [{ name: selectedFile }]
+				: await fs.promises.readdir(path.join(root, folder), { withFileTypes: true });
 		} catch (error) {
 			// A folder that is gone counts as missing below. An unreadable folder is not an empty one.
 			if (error.code !== "ENOENT") unsure.push({ path: folder, why: "cannot-read" });
@@ -242,7 +244,7 @@ export async function scan_folder(root, looks, now, skipped) {
 					if (entry !== "cannot-read") skippedFileIds.add(file_id(entry));
 				} else if (entry === "cannot-read") {
 					unsure.push({ path: file, why: entry });
-				} else if (!(entry.isFile() || entry.isDirectory()) || entry.dev !== rootDevice) {
+				} else if (!(entry.isFile() || (!selectedFile && entry.isDirectory())) || entry.dev !== rootDevice) {
 					// Never follow a link. It can point to files that the user did not choose to sync.
 					unsure.push({ path: file, why: "link" });
 				} else {

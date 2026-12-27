@@ -10,12 +10,14 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { directory, lock, problem, stat } from "./download-files.mjs";
 import { BATCH_SIZE, failure, local_failure, MAX_ATTEMPTS, open_source, transfer } from "./download.mjs";
 import {
 	do_local_action,
 	drop_file,
+	file_id_at,
 	hidden_reason,
 	is_skipped_name,
 	local_tree,
@@ -111,6 +113,10 @@ function check_destination(destination) {
 	// Make no folder before the place is checked. So start at the nearest folder that is there.
 	let existing = path.resolve(destination);
 	const names = [];
+	if (stat(existing)?.isFile()) {
+		names.push(path.basename(existing));
+		existing = path.dirname(existing);
+	}
 	while (!stat(existing)) {
 		const parent = path.dirname(existing);
 		if (parent === existing) throw problem("unsafe_path", "There is no disk at " + existing);
@@ -139,7 +145,18 @@ function check_destination(destination) {
  * `twoWay`: also send local changes. Only the first sync of a folder can set it. `yes`: the user accepts the questions
  * of the last round. `content_type` gives the type of an upload by its name.
  */
-export async function sync_folder({ origin, source, destination, device, exclude, twoWay, yes, post, content_type }) {
+export async function sync_folder({
+	origin,
+	source,
+	destination,
+	device,
+	exclude,
+	twoWay,
+	yes,
+	post,
+	content_type,
+	connect,
+}) {
 	const report = {
 		status: "running",
 		source,
@@ -151,7 +168,11 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		safety: [],
 		notes: [],
 	};
-	const { request, root_id, identify_key } = open_source({ origin, source, post, record, report });
+	let client;
+	let request;
+	let selectedFile;
+	let firstItem;
+	let connecting = false;
 	let close;
 	let state;
 	let place;
@@ -186,8 +207,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	// How often the cloud was not as the plan saw it, by item.
 	const againCounts = new Map();
 	let isCloudOld = false;
-	// The user said yes to a question. Then the changes of this round do not count for the next one.
-	let isAccepted = false;
+	const accepted = new Set();
 	let cloudReads = 0;
 	let sent = 0;
 
@@ -206,32 +226,50 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		left.set(key_of(action), note_of(error, action.path ?? action.from ?? cloud_path(action.id), why));
 	}
 
-	/**
-	 * A missing, empty or other folder must not look like a folder in which the user deleted everything.
-	 */
-	async function check_folder(saved) {
+	// Keep the state and any unsent files. Putting the old folder back must not restart this sync.
+	function stop_sync() {
+		if (!state.about.has("stopped")) state.save([{ in: "about", id: "stopped", row: true }]);
 		const unsent = state.about.get("unsent");
-		const help =
-			" Put the folder back. To start a new sync, first rename " +
-			destination +
-			STATE_END +
-			". Its folder safety can hold files of yours." +
-			(saved.twoWay ? " A new two-way sync needs an empty folder, so use another path with --to." : "") +
-			(unsent ? " It does not know the " + unsent + " changes that were not sent yet." : "");
-		if (!stat(destination)) throw problem("folder_lost", "The synced folder is missing: " + destination + "." + help);
-		directory(destination);
-		place = await open_place(destination, destination + STATE_END, settings.device);
-		// Do not count a file that was on its way in the last round. If that round was killed, the only file can be in `tmp/`,
-		// and then sync made the folder empty, not the user.
-		const hasFiles = [...state.base.values()].some((row) => row.here && !row.skipped && !row.leaving);
-		// The system or an --exclude name can leave a file in a folder that is empty for the user.
-		const isEmpty = fs.readdirSync(destination).every((name) => is_skipped_name(name, skipped));
-		if (hasFiles && !rootLost && isEmpty) {
-			throw problem("folder_lost", "The synced folder has no files to sync any more: " + destination + "." + help);
+		throw problem(
+			selectedFile ? "file_lost" : "folder_lost",
+			"Sync stopped because the selected item was removed or replaced. Keep " +
+				destination +
+				STATE_END +
+				" and its safety folder. To start again, rename that state folder and use an empty destination." +
+				(unsent ? " Changes that were not sent: " + unsent + "." : ""),
+		);
+	}
+
+	function check_root() {
+		const saved = state.about.get("sync");
+		const root = selectedFile ? path.dirname(destination) : destination;
+		const entry = stat(root);
+		if (
+			!entry?.isDirectory() ||
+			(saved.rootFileId !== null && file_id_at({ root }, "", "folder") !== saved.rootFileId)
+		) {
+			// A missing drive or parent is not a removal of this selection.
+			directory(destination + STATE_END);
+			stop_sync();
 		}
-		if (place.rootFileId !== saved.rootFileId) {
-			throw problem("folder_lost", "Another folder is now at " + destination + "." + help);
-		}
+		return entry.ctimeMs;
+	}
+
+	function missing_file() {
+		if (!selectedFile) return false;
+		const entry = stat(destination);
+		if (entry && !entry.isFile()) throw problem("unsafe_path", "Choose a regular file: " + destination);
+		const row = state.base.get(state.about.get("sync").identity.rootId);
+		return !entry && row?.here && !row.leaving;
+	}
+
+	async function check_selection() {
+		const stamp = check_root();
+		if (!missing_file()) return stamp;
+		// Editors can remove the old name briefly before putting the saved file in its place.
+		await sleep(QUIET_MS);
+		check_root();
+		if (missing_file()) stop_sync();
 	}
 
 	/**
@@ -274,30 +312,48 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 */
 	async function open_round() {
 		const saved = state.about.get("sync");
+		selectedFile = saved?.selectedFile;
+		if (state.about.has("stopped")) stop_sync();
+		if (saved) await check_selection();
 		const isTwoWay = saved ? (saved.twoWay ?? false) : twoWay;
 		if (twoWay && !isTwoWay) {
 			const message = "This folder has a one-way sync, and that cannot change. Nothing was changed.";
 			throw problem("one_way", message + " For a two-way sync, choose a new empty folder with --to.");
 		}
-		const caller = await identify_key(["files:list", "files:download", ...(isTwoWay ? ["files:write"] : [])]);
+		// A local stop must work even when the key is missing.
+		connecting = true;
+		if (connect) ({ origin, post } = connect());
+		connecting = false;
+		client = open_source({ origin, source, post, record, report });
+		request = client.request;
+		const caller = await client.identify_key(["files:list", "files:download", ...(isTwoWay ? ["files:write"] : [])]);
 		if (isTwoWay && caller.serviceAccountId !== null) {
 			throw problem("wrong_key", "A two-way sync needs a personal key, not the key of a service account.");
 		}
 		let rootError = null;
-		const identity = {
-			...caller,
-			rootId: await root_id(caller.workspaceId).catch((error) => {
-				if (!saved) throw error;
-				rootError = error;
-				return saved.identity.rootId;
-			}),
-		};
+		firstItem = await client.root_item(caller.workspaceId).catch((error) => {
+			if (!saved) throw error;
+			rootError = error;
+			return null;
+		});
+		const identity = { ...caller, rootId: firstItem?.nodeId ?? saved.identity.rootId };
+		if (!saved && firstItem.kind === "file") selectedFile = path.basename(destination);
 		settings = {
 			device: device ?? saved?.device ?? "pc",
 			exclude: exclude ?? saved?.exclude ?? [],
 			twoWay: isTwoWay,
+			...(selectedFile ? { selectedFile } : {}),
 		};
 		skipped = [...SKIPPED_NAMES, ...settings.exclude];
+		const root = selectedFile ? path.dirname(destination) : destination;
+		if (
+			selectedFile &&
+			(selectedFile !== path.basename(destination) ||
+				hidden_reason(selectedFile, skipped) ||
+				(firstItem && hidden_reason(firstItem.name, skipped)))
+		) {
+			throw problem("unsafe_path", "Choose a file name that sync can use and does not skip.");
+		}
 		if (saved) {
 			for (const [key, what] of [
 				["origin", "The server"],
@@ -305,7 +361,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				["workspaceId", "The workspace of the key"],
 				["sponsorUserId", "The person of the key"],
 				["serviceAccountId", "The service account of the key"],
-				["rootId", "The workspace folder at " + source],
+				["rootId", "The workspace item at " + source],
 			]) {
 				if (identity[key] === saved.identity[key]) continue;
 				const help = " Use the key and the folder of the last sync, or give another local folder with --to.";
@@ -326,26 +382,41 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			if (rootError) await check_locked(rootError, identity.rootId);
 			else if (state.about.has("locked")) state.save([{ in: "about", id: "locked", row: null }]);
 			mark_skipped();
-			await check_folder(saved);
+			place = await open_place(root, destination + STATE_END, settings.device);
+			await check_selection();
 		} else {
-			directory(destination, true);
-			place = await open_place(destination, destination + STATE_END, settings.device);
-			if (isTwoWay) await check_two_way();
+			if (selectedFile && stat(destination)) {
+				throw problem("not_empty", "For a new file sync, choose a local file that does not exist yet.");
+			}
+			directory(root, true);
+			place = await open_place(root, destination + STATE_END, settings.device);
+			if (isTwoWay) check_two_way();
 		}
 		const about = { identity, rootFileId: place.rootFileId, ...settings };
 		if (!isDeepStrictEqual(saved, about)) state.save([{ in: "about", id: "sync", row: about }]);
 		rootId = identity.rootId;
 		report.mode = isTwoWay ? "two-way" : "one-way";
 		if (isTwoWay && !rootLost) {
-			sender = open_sender({ origin, state, place, source, rootId, request, post, content_type, sent_counts });
+			sender = open_sender({
+				origin,
+				state,
+				place,
+				source,
+				rootId,
+				request,
+				post,
+				content_type,
+				sent_counts,
+				check_selection,
+			});
 		}
 	}
 
 	/**
-	 * Check the folder and the workspace of a new two-way sync.
+	 * Check the new local destination. The server checks sharing on each real change.
 	 */
-	async function check_two_way() {
-		if (fs.readdirSync(destination).length > 0) {
+	function check_two_way() {
+		if (!selectedFile && fs.readdirSync(destination).length > 0) {
 			// Nobody could tell a new file from one that was deleted in the cloud long ago.
 			throw problem("not_empty", "A new two-way sync needs an empty folder. This one is not empty: " + destination);
 		}
@@ -353,22 +424,6 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			const message = "This disk gives a file a new id when it moves, for example a USB stick with FAT.";
 			throw problem("wrong_disk", message + " A two-way sync needs a disk with NTFS, or a one-way sync.");
 		}
-		if (source === "/") return;
-		// The folder is there already, so this makes nothing. It only asks if the server would take a change.
-		const answer = await post("files/mkdir", { paths: [source], unsharedOnly: true }).catch(() => null);
-		const { errorCode: code, reason } = answer?.json ?? {};
-		// All other reasons can go away. Until then the changes wait, and downloads work.
-		if (answer?.ok || ["not_ready", "move_busy"].includes(code) || (code === "shared" && reason !== "not_personal"))
-			return;
-		if (code === "shared") {
-			const message = "A two-way sync works only in a workspace of your personal organization. This one is ";
-			throw problem("not_personal", message + report.workspace + ". Use a one-way sync here.");
-		}
-		if (code === "invalid_input") {
-			throw failure("files/mkdir", "old_server", "This server does not support two-way sync yet.");
-		}
-		const message = "The server did not say if it takes your changes. Try again.";
-		throw failure("files/mkdir", answer ? "api_error" : "network_error", message, answer?.status);
 	}
 
 	/**
@@ -404,6 +459,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			state: itemState,
 			version: needsVersion ? contentVersion : null,
 			readOnly: readOnly === true,
+			restricted: item.restricted === true,
 			// A state folder in the synced folder would stop the next round.
 			hidden: is_state_folder(name) ? "skipped" : hidden_reason(name, skipped),
 			size: Number.isFinite(item.size) ? item.size : 0,
@@ -428,6 +484,15 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	}
 
 	async function list_cloud() {
+		const workspaceId = state.about.get("sync").identity.workspaceId;
+		if (selectedFile) {
+			const item = firstItem ?? (await client.root_item(workspaceId));
+			firstItem = null;
+			if (item.nodeId !== rootId || item.kind !== "file") {
+				throw failure("source", "source_changed", "The workspace file changed during sync.");
+			}
+			return new Map([[rootId, cloud_item({ ...item, parentNodeId: null, name: selectedFile })]]);
+		}
 		const items = new Map();
 		for (let cursor = null, isDone = false; !isDone;) {
 			const page = await request("files/list", { path: source, recursive: true, limit: 100, cursor });
@@ -439,7 +504,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			({ cursor, isDone } = page);
 		}
 		// Another folder can take the path while the list runs.
-		if ((await root_id(state.about.get("sync").identity.workspaceId)) !== rootId) {
+		if ((await client.root_id(workspaceId)) !== rootId) {
 			throw failure("source", "source_changed", "The workspace folder changed while it was listed.");
 		}
 		return connected(items);
@@ -508,9 +573,16 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	 * Look at the folder until nothing in it is changing, but not for ever.
 	 */
 	async function read_local() {
+		const started = check_root();
 		for (let turn = 0; ; turn++) {
 			const now = Date.now();
-			const scan = await scan_folder(destination, state.looks, now, skipped);
+			check_root();
+			const scan = await scan_folder(place.root, state.looks, now, skipped, selectedFile);
+			const changed = check_root() !== started;
+			// More names disappearing while we scan can mean a recursive removal is still in progress.
+			if (settings.twoWay && scan.changes.some(({ row }) => row?.missingSince !== undefined && (changed || turn > 0))) {
+				throw problem("changed", "The folder changed while sync was checking removals. Run sync again.");
+			}
 			state.save(scan.changes);
 			({ unsure } = scan);
 			skippedFileIds = place.fileIds ? scan.skippedFileIds : new Set();
@@ -521,7 +593,10 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				}
 				wait = Math.max(wait, (look.missingSince ?? look.since) + QUIET_MS - now);
 			}
-			if (wait <= 0 || turn === MAX_WAITS || wait > place.waitMs) return;
+			if (wait <= 0 || turn === MAX_WAITS || wait > place.waitMs) {
+				if (missing_file()) stop_sync();
+				return;
+			}
 			process.stderr.write("Waiting " + Math.ceil(wait / 1000) + "s for files that changed just now.\n");
 			await pause(place, wait);
 		}
@@ -673,7 +748,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
 						// A move can change the path between the list and the signed download.
-						const syncedPath = link.revisionPath ?? (source === "/" ? "/" : source + "/") + cloud_path(action.id);
+						const syncedPath =
+							link.revisionPath ??
+							(selectedFile ? source : (source === "/" ? "/" : source + "/") + cloud_path(action.id));
 						const revision = link.revisionPath ? link.revision : undefined;
 						downloads.set(action.id, { ...saved, version: link.contentVersion, revision, syncedPath });
 						report.bytes += saved.size;
@@ -761,6 +838,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			return true;
 		}
 
+		await check_selection();
 		const saved = downloads.get(id);
 		const before = before_action(action, base, cloud, saved);
 		const undo = before.map((change) => ({ ...change, row: base.get(change.id) ?? null }));
@@ -811,7 +889,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 	const recent_sends = () => (state.about.get("sent") ?? []).filter(({ hour }) => hour > Date.now() - 24 * HOUR_MS);
 
 	function sent_counts(sends, deletes, targets = [], hours = recent_sends()) {
-		if (isAccepted || deletes + sends === 0) return [];
+		if (deletes + sends === 0 || accepted.has(deletes ? "mass-delete" : "many-sends")) return [];
 		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 		// Leave counts saved by older clients alone. They have no target IDs.
 		const now = hours.find((each) => each.hour === hour && each.targets) ?? { deletes: 0, sends: 0, targets: [] };
@@ -837,6 +915,9 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		// Without an answer, the next call would wait in vain too.
 		let isAnswered = true;
 		while (actions.length > 0 && isRight && isAnswered) {
+			if (selectedFile && actions.some((action) => action.do !== "save" || action.id !== rootId)) {
+				throw problem("changed", "Only the selected file can be saved. Run sync again.");
+			}
 			const outcomes = await sender.send(actions);
 			const busy = [];
 			for (const [action, outcome] of outcomes) {
@@ -953,6 +1034,7 @@ export async function sync_folder({ origin, source, destination, device, exclude
 				...tree,
 				rootLost,
 				twoWay: settings.twoWay,
+				selectedFile,
 				lastDay,
 				caseSensitive: place.caseSensitive,
 				skippedFileIds,
@@ -966,10 +1048,16 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			// The user said yes to a number of files. When there are more now, ask again.
 			const is_accepted = ({ ask, files }) => asked.some((old) => old.ask === ask && files <= old.files);
 			const confirmed = yes ? plan.asks.filter(is_accepted).map(({ ask }) => ask) : [];
-			if (confirmed.length > 0) {
-				isAccepted = true;
-				state.save([{ in: "about", id: "sent", row: null }]);
-				plan = plan_sync({ ...input, lastDay: { deletes: 0, sends: 0 }, confirmed });
+			if (confirmed.length > 0 && confirmed.length === plan.asks.length) {
+				// Accepting uploads must never clear a delete warning or its count.
+				for (const ask of confirmed) accepted.add(ask);
+				const counts = recent_sends().map((row) => ({
+					...row,
+					...(accepted.has("mass-delete") ? { deletes: 0, targets: [] } : {}),
+					...(accepted.has("many-sends") ? { sends: 0 } : {}),
+				}));
+				state.save([{ in: "about", id: "sent", row: counts }]);
+				plan = plan_sync({ ...input, confirmed });
 			}
 			if (plan.actions.length === 0) return { ...plan, ...tree, notes: [...plan.notes, ...online.values()] };
 			for (const note of plan.notes) {
@@ -1113,12 +1201,13 @@ export async function sync_folder({ origin, source, destination, device, exclude
 			const message =
 				`You cannot open the workspace folder of this sync any more. Copies deleted: ${report.actions.remove ?? 0}. ` +
 				`Files and folders of yours that moved to ${destination}${STATE_END}/safety: ${report.safety.length}. ` +
-				`Items that are still in ${destination}: ${fs.readdirSync(destination).length}.`;
+				`Items that are still in ${destination}: ${selectedFile ? Number(!!stat(destination)) : fs.readdirSync(destination).length}.`;
 			throw failure("files/stat", "permission_denied", message, 403);
 		}
 		report.status = unfinished.size || report.notes.some((note) => WAITING.includes(note.why)) ? "partial" : "complete";
 		return { report, exitCode: report.status === "complete" ? 0 : 1 };
 	} catch (cause) {
+		if (connecting) throw cause;
 		add_notes([]);
 		const isFull = cause.code === "ENOSPC";
 		const known = isFull ? problem("disk_full", "The disk is full. Make space and sync again.") : cause;

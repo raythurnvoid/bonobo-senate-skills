@@ -161,16 +161,22 @@ export function open_source({ origin, source, post, record, report }) {
 		}
 	}
 
-	async function root_id(workspaceId) {
-		if (source === "/") return workspaceId;
+	async function root_item(workspaceId) {
+		if (source === "/") return { nodeId: workspaceId, kind: "folder" };
 		const stat = (await request("files/stat", { paths: [source] }))?.items?.[0];
-		if (!stat) throw failure("files/stat", "invalid_response", "Incomplete answer about the source folder.");
+		if (!stat) throw failure("files/stat", "invalid_response", "Incomplete answer about the source.");
 		if (stat?.status === "denied" || stat?.item?.locked)
-			throw failure("files/stat", "permission_denied", "Source folder is locked.", 403);
-		if (stat?.status !== "found" || stat.item?.kind !== "folder" || !stat.item.nodeId) {
-			throw failure("files/stat", "missing_folder", "Source folder was removed or is not a folder.");
+			throw failure("files/stat", "permission_denied", "Source is locked.", 403);
+		if (stat.status !== "found" || !["file", "folder"].includes(stat.item?.kind) || !stat.item.nodeId) {
+			throw failure("files/stat", "missing_folder", "Source was removed or is unavailable.");
 		}
-		return stat.item.nodeId;
+		return stat.item;
+	}
+
+	async function root_id(workspaceId) {
+		const item = await root_item(workspaceId);
+		if (item.kind !== "folder") throw failure("files/stat", "missing_folder", "Source is not a folder.");
+		return item.nodeId;
 	}
 
 	async function identify_key(scopes = ["files:list", "files:download"]) {
@@ -199,7 +205,7 @@ export function open_source({ origin, source, post, record, report }) {
 		return { ...identity, rootId: await root_id(identity.workspaceId) };
 	}
 
-	return { request, root_id, identify_key, identify };
+	return { request, root_item, root_id, identify_key, identify };
 }
 
 export async function download_folder({ origin, source, destination, resume, post }) {

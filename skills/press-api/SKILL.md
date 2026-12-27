@@ -3,7 +3,7 @@ name: press-api
 description: Upload, download, list, read, and organize files in a Bonobo Senate workspace from your computer with an API key, through the public API and its helper CLI. Use it to upload folders, download folders with resume, make folders, move, rename, copy, delete, list the Trash, or restore files, check paths, read files, call any /api/v1 route, work with plugin data, or read saved AI conversations. Inside the app, it covers the allowed Files reads in execute_code. It is a client guide, not a guide to changing the Bonobo Senate backend.
 compatibility: Node 22 or newer, and network access to the API origin.
 metadata:
-  version: "1.13.27"
+  version: "1.14.0"
 ---
 
 # Bonobo Senate API client
@@ -27,6 +27,8 @@ explicitly passes that flag with a `files:read-only` grant. It still moves items
 Exit codes: 0 ok, 1 a request failed or a copy was incomplete, 2 usage error, 3 cannot reach the API or lost its answer, 4 no API key. If a reply to `rm`, `restore`, `mv` or `cp` is lost, check the job, current files and Trash before doing anything again. A request ID protects you only while the server keeps its record. Read [setup](references/setup.md) for every command's details and the Windows notes.
 
 Use `download /notes --to ./notes` to copy a folder to your computer. Check progress with `download-status --to ./notes`. Add `--resume` to the original command to finish an interrupted copy. See [folder downloads](references/download.md) for permissions, conflicts, and the error log.
+
+Use `sync /notes --to ./notes` for repeated downloads or `sync /notes/a.md --to ./a.md` for one file. Add `--two-way` on the first run to send changes. Removing the selected local item stops sync. Removing items inside a two-way folder sends them to Trash. Read [sync and restart](references/files.md#sync-and-restart) first.
 
 ## Guides
 

@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.27";
+const VERSION = "1.14.0";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -39,11 +39,14 @@ Files:
   download <folder> --to <dir> [--resume]
                                   Copy the folder contents. Keep existing local files and record failures.
   download-status --to <dir>      Show the last download checkpoint. Works offline.
-  sync <folder> --to <dir> [--two-way] [--yes] [--exclude <name>]... [--device <name>]
-                                  Make the local folder equal to the workspace folder, once. Run it again for new
-                                  changes. Nothing is sent, except with --two-way. It never overwrites a local edit:
-                                  that file gets a conflict name with --device in it, or goes to
-                                  <dir>.bonobo-sync/safety.
+  sync <folder or file> --to <local path> [--two-way] [--yes] [--exclude <name>]... [--device <name>]
+                                  Run once. Repeat to pick up more changes. Only --two-way sends your changes.
+                                  For one file, use sync /notes/a.md --to ./a.md --two-way. Choose an unused path.
+                                  Only this file syncs. A conflict keeps your edit in <local path>.bonobo-sync/safety.
+                                  In a folder a conflict can also get a new name with --device in it.
+                                  Removing the selected local file or folder stops sync. Its online copy stays.
+                                  Keep the .bonobo-sync folder. To start over, rename it and use a new local copy.
+                                  Stop scheduled runs and let sync finish before removing a whole folder.
                                   --exclude skips a name, for example *.log. Both options are remembered. New
                                   --exclude names replace the old ones, and --exclude "" clears them.
                                   These names are always skipped, in both directions. The report names only those in the
@@ -53,13 +56,13 @@ Files:
                                   still so 15 minutes later, the next sync deletes the unchanged copies. Files that
                                   you changed or made go to <dir>.bonobo-sync/safety. Files with an --exclude
                                   name stay.
-                                  --two-way also sends your new files, edits, renames, moves and deletes. A delete
-                                  goes to the Trash. Give it at the first sync, into an empty folder. It stays on for
-                                  this folder, and a one-way folder never becomes two-way. It needs a personal key with
+                                  Inside a folder --two-way sends new files, edits, renames, moves and deletes.
+                                  Use it on the first sync into an empty folder or a new file. The mode stays set.
+                                  It needs a personal key with
                                   files:write, and a workspace of your personal organization.
                                   A delete needs the original ID and saved file revision. A changed target stays.
-                                  Only empty folders go to Trash. A folder with items stays online for review in
-                                  Bonobo Senate. Missing local copies can come back through normal downloads.
+                                  Deleting contents sends them to Trash, even the last file. Known children go
+                                  first, then empty folders. New or changed files can bring their folder back.
                                   If an older sync cannot tell which files you made, keep the folder and its state.
                                   Sync to a new empty folder. Compare contents and recover only work you know is yours.
                                   It sends only while no other person can open the workspace. One public link, one
@@ -87,8 +90,8 @@ Files:
                                   The daily warning counts files sent to Trash even while the job is running.
                                   Sync asks first when you deleted more than 200 files in 24 hours, or more than half of
                                   10 or more files, and when it would send more than 100 files in 24 hours. --yes
-                                  accepts what the last sync asked. With fewer than 10 files it does not ask before it
-                                  deletes them all, but it stops when the folder has no file to sync left.
+                                  accepts what the last sync asked. With fewer than 10 files it can send all of
+                                  them to Trash without asking. See references/files.md for how to restart safely.
   write <path> --from <file | -> [--if-revision <revision>] [--folder-id <node id>]
                                   Create a text file or replace its whole text. - reads stdin.
   mkdir <path>... [--folder-id <node id>]
@@ -1125,15 +1128,13 @@ async function command_sync(args) {
 	});
 	if (positionals.length !== 1 || !values.to) {
 		throw new UsageError(
-			"Use sync <folder> --to <directory> [--two-way] [--yes] [--exclude <name>]... [--device <name>].",
+			"Use sync <folder or file> --to <local path> [--two-way] [--yes] [--exclude <name>]... [--device <name>].",
 		);
 	}
 	if (values.exclude?.some((name) => /[\\/]/u.test(name))) {
 		throw new UsageError("--exclude takes the name of a file or folder, not a path. Example: --exclude videos");
 	}
 	const source = source_folder(positionals);
-	const credentials = load_credentials();
-	credentials.origin = check_origin(credentials.origin);
 	const { sync_folder } = await import("./sync.mjs");
 	const result = await sync_folder({
 		source,
@@ -1143,8 +1144,14 @@ async function command_sync(args) {
 		device: values.device,
 		twoWay: values["two-way"],
 		yes: values.yes,
-		origin: credentials.origin,
-		post: (route, body) => post(credentials, route, body, AbortSignal.timeout(90_000)),
+		connect() {
+			const credentials = load_credentials();
+			credentials.origin = check_origin(credentials.origin);
+			return {
+				origin: credentials.origin,
+				post: (route, body) => post(credentials, route, body, AbortSignal.timeout(90_000)),
+			};
+		},
 		content_type,
 	});
 	print_json(result.report);

@@ -555,9 +555,22 @@ export function plan_sync(input) {
 
 	const sends = (item) => twoWay && !item.readOnly;
 
-	// Use the normal restore path for missing nonempty folders and their missing contents.
-	// Once the folder comes back, none of those files should look deleted on its own.
+	// Keep the path to a new or edited child. If part of the tree was skipped or unreadable,
+	// bring the missing folder back as a whole. We cannot tell what moved inside it.
+	const needed = new Set();
 	if (twoWay) {
+		const protectedFolders = new Set();
+		for (const item of cloud.values()) {
+			const { id, state } = item;
+			if (item.parentId === null || state === "trash" || state === "away") continue;
+			const protect = held.has(id) || standing(id) !== "ready" || item.readOnly;
+			if (!protect && !base.get(id)?.leaving && (at.has(id) || missing_wish(id) !== "again")) continue;
+			const keep = protect ? protectedFolders : needed;
+			for (let parent = item.parentId; parent != null && !at.has(parent) && !keep.has(parent);) {
+				keep.add(parent);
+				parent = cloud.get(parent)?.parentId;
+			}
+		}
 		for (const row of missing) {
 			const { id } = row;
 			// A renamed link is still here even when its old folder is gone.
@@ -574,6 +587,7 @@ export function plan_sync(input) {
 				if (held.has(id) || standing(id) !== "ready") rowActions.push({ do: "settle", id, patch: notHere });
 			}
 			if (cutOff.has(id) || held.has(id) || !named.has(id) || standing(id) !== "ready") continue;
+			if (!protectedFolders.has(id) && !cloud.get(id).restricted && !entry_at(expected.get(id))) continue;
 			cutOff.add(id);
 			notes.push({ why: "folder-not-empty", id, path: expected.get(id) });
 		}
@@ -692,7 +706,7 @@ export function plan_sync(input) {
 		const row = base.get(id);
 		const item = cloud.get(id);
 		if (held.has(id)) return "wait";
-		if (!row?.here || comes_back(row)) return "again";
+		if (!row?.here || comes_back(row) || needed.has(id)) return "again";
 		if (!sends(item) || item.version !== row.version) return "again";
 		return named.has(id) ? "wait" : "trash";
 	}
@@ -866,6 +880,10 @@ export function plan_sync(input) {
 
 	const newNames = new Set();
 	function set_aside(entry, id, forget) {
+		if (input.selectedFile) {
+			diskActions.push({ do: "to-safety", id, path: entry.path, ...must_find(entry) });
+			return;
+		}
 		// An edited file in the Trash can leave a parked name and also be in the way of another item.
 		if (asidePaths.has(entry.path)) return;
 		asidePaths.add(entry.path);
@@ -1153,13 +1171,10 @@ export function plan_sync(input) {
 		}
 		if (wish === "trash") {
 			if (item.kind === "file") trashedFiles++;
-			const parentWish = item.parentId === null || at.has(item.parentId) ? null : missing_wish(item.parentId);
-			// A missing folder must never turn into a list of child deletes.
-			if (parentWish !== "trash" && parentWish !== "wait") {
-				const path = expected.get(id);
-				const there = (path !== undefined && entry_at(path)?.fileId) || null;
-				trashes.push({ do: "trash", id, kind: item.kind, version: item.version, path, there });
-			}
+			// Only leaves can go now. The next plan checks whether their folder is empty.
+			const path = expected.get(id);
+			const there = (path !== undefined && entry_at(path)?.fileId) || null;
+			trashes.push({ do: "trash", id, kind: item.kind, version: item.version, path, there });
 			continue;
 		}
 

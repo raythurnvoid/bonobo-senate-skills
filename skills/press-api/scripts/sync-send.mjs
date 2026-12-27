@@ -87,13 +87,25 @@ function outcome_of({ errorCode: code = "unknown", reason }) {
  *
  * It saves the rows of `before_action` itself. For an action that did not run, the old rows are back at the end.
  */
-export function open_sender({ origin, state, place, source, rootId, request, post, content_type, sent_counts }) {
+export function open_sender({
+	origin,
+	state,
+	place,
+	source,
+	rootId,
+	request,
+	post,
+	content_type,
+	sent_counts,
+	check_selection,
+}) {
 	const { base, cloud } = state;
 
 	/**
 	 * The path of a cloud item in the workspace. Null is the synced folder.
 	 */
 	function path_of(id) {
+		if (id === rootId) return source;
 		const names = [];
 		for (let item = cloud.get(id); item; item = cloud.get(item.parentId)) names.unshift(item.name);
 		return "/" + [source.slice(1), ...names].filter(Boolean).join("/");
@@ -109,14 +121,16 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 	 * Ask for a change. The answer is null when nobody knows if it ran. "Too many calls" did nothing, so it can wait and
 	 * go again.
 	 */
-	async function change(route, body) {
+	async function change(route, body, can_retry) {
 		for (let attempt = 1; ; attempt++) {
+			await check_selection();
 			const result = await post(route, { ...body, unsharedOnly: true }).catch(() => null);
 			if (result?.status === 401) throw failure(route, "unauthenticated", "The key does not work any more.", 401);
 			if (result?.json?.errorCode !== "rate_limited" || attempt === MAX_ATTEMPTS) {
 				return result === null || result.status >= 500 ? null : result;
 			}
 			await sleep(Math.ceil(result.json.retryAfterMs ?? 2000));
+			if (can_retry && !can_retry(await check_selection())) return result;
 		}
 	}
 
@@ -428,10 +442,13 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 	async function finish_job({ jobId, refused = [] }, paths, outcomes) {
 		let job = null;
 		// A replay can say isDone even for a failed job.
-		for (let waited = 0; jobId; waited += 1000) {
+		for (let waited = 0, delay = 1000; jobId;) {
 			job = await request("files/jobs/get", { jobId });
 			if (!RUNNING.includes(job?.status) || waited >= RESULT_MS) break;
-			await sleep(1000);
+			const wait = Math.min(delay, RESULT_MS - waited);
+			await sleep(wait);
+			waited += wait;
+			delay = Math.min(delay * 2, 10_000);
 		}
 		const incomplete = job && (job.status !== "succeeded" || job.progress?.skipped);
 		for (const [action, path] of paths) {
@@ -501,6 +518,7 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 
 	async function trash(actions) {
 		const outcomes = new Map();
+		const started = await check_selection();
 		const now = await look(actions.map(({ id }) => path_of(id)));
 		const paths = new Map();
 		for (const action of actions) {
@@ -528,6 +546,8 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 		}
 		if (paths.size === 0) return outcomes;
 
+		// More names can disappear while we check the online revisions.
+		if ((await check_selection()) !== started) throw changed(place.root);
 		const targets = [...paths].map(([{ id, kind }, path]) => {
 			// An earlier server rejects this field instead of moving a whole tree to Trash.
 			if (kind === "folder") return { path, nodeId: id, emptyOnly: true };
@@ -540,7 +560,13 @@ export function open_sender({ origin, state, place, source, rootId, request, pos
 			};
 		});
 		const end = begin([...paths.keys()]);
-		const result = await change("files/delete", { paths: targets, requestId: randomUUID() });
+		const result = await change(
+			"files/delete",
+			{ paths: targets, requestId: randomUUID() },
+			(stamp) =>
+				stamp === started &&
+				[...paths.keys()].every(({ path, kind, there }) => path === undefined || file_id_at(place, path, kind) === there),
+		);
 		if (["invalid_input", "update_required", "conflict"].includes(result?.json?.errorCode)) {
 			for (const action of paths.keys()) outcomes.set(action, { refused: result.json.errorCode });
 			return end(outcomes);
