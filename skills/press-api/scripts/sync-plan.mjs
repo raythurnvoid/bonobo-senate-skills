@@ -294,7 +294,7 @@ export function plan_sync(input) {
 		// Sync removed the download but another link may remain. Only its unchanged bytes can rejoin it on return.
 		if (!row.here && row.leaving) {
 			const link = byFileId.get(row.fileId);
-			if (link && (input.rootLost || link.hash === row.localHash)) missing.push(row);
+			if (link && (input.rootLost || link.busy || link.hash === row.localHash)) missing.push(row);
 		}
 	}
 	// Folders first. A file is looked for at its path when its folder is found again.
@@ -1097,7 +1097,8 @@ export function plan_sync(input) {
 		if (row.leaving || isElsewhere || isUnsent || (entry.fileId ?? null) !== (row.fileId ?? null)) {
 			const localPlace = isElsewhere ? { ...place_here(entry), aside: true } : row.localPlace;
 			const sending = isUnsent ? null : row.sending;
-			rowActions.push({ do: "settle", id, patch: { fileId: entry.fileId, leaving: false, localPlace, sending } });
+			const patch = { fileId: entry.fileId, here: true, leaving: false, localPlace, sending };
+			rowActions.push({ do: "settle", id, patch });
 		}
 	}
 
