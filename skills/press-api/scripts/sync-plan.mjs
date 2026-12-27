@@ -289,7 +289,14 @@ export function plan_sync(input) {
 	// A row can be cut off from the tree: its folder has no row any more, or two folders change places and each row
 	// names the other one as its folder. Nobody deleted these items on purpose, so never send them to the Trash.
 	const cutOff = new Set();
-	for (const row of base.values()) if (row.here && !seen.has(row.id)) cutOff.add(row.id);
+	for (const row of base.values()) {
+		if (row.here && !seen.has(row.id)) cutOff.add(row.id);
+		// Sync removed the download but another link may remain. Only its unchanged bytes can rejoin it on return.
+		if (!row.here && row.leaving) {
+			const link = byFileId.get(row.fileId);
+			if (link && (input.rootLost || link.hash === row.localHash)) missing.push(row);
+		}
+	}
 	// Folders first. A file is looked for at its path when its folder is found again.
 	for (const kind of cutOff.size > 0 ? ["folder", "file"] : []) {
 		for (const id of cutOff) {
@@ -1422,7 +1429,9 @@ export function before_action(action, base, cloud, bytes) {
 	}
 	// Somebody can restore an item from the Trash before the next round. Then it must not go there a second time.
 	if (["rename", "set-aside", "remove", "remove-folder", "to-safety", "trash"].includes(action.do)) {
-		return [{ in: "base", id: row.id, row: { ...row, fileId, leaving: true } }];
+		// Keep the disk ID of the extra link without claiming a new file at the removed path.
+		const here = row.here && !action.keepOrigin;
+		return [{ in: "base", id: row.id, row: { ...row, fileId, here, leaving: true } }];
 	}
 	if (action.do === "save") return [{ in: "base", id: row.id, row: { ...row, sending: action.sending } }];
 	return [];
