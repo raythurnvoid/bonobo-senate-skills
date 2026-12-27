@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.13.26";
+const VERSION = "1.13.27";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -101,7 +101,7 @@ Files:
   rm <path>... [--wait] [--force] [--request-id <id>]
                                   Move files and folders to Trash, like rm -r. restore brings them back.
                                   --force overrides Read-only with the files:read-only scope.
-                                  Rerun with the printed request id after a lost answer.
+                                  If the reply is lost, check the job and the files before acting again.
   trash [--folder <node id>] [--all-deleted] [--all] [--cursor <c>]
                                   List the Trash of the workspace root, newest delete first. --folder lists
                                   the Trash of one live folder. --all-deleted lists every deleted item
@@ -117,6 +117,13 @@ Files:
   cp <path>... <to> [--on-conflict error|replace|skip] [--parents] [--request-id <id>] [--wait]
                                   Copy, like cp -r. Folders merge into an existing folder of the same name.
   job <job id> [--wait]           Show a job that rm, restore, mv, or cp started. --wait waits until it ends.
+                                  The first reply can miss later failures. Check each job.
+  Lost rm, restore, mv or cp reply?
+    Retry only while the server still has the request record.
+    Use the same API key and arguments with --request-id <original id>.
+    If unsure, or if history, the job or its details may be missing, stop.
+    Check the current files and Trash first. A path can now point to a different item.
+    With --parents the CLI can create folders before the move or copy request.
   upload <local path>... --to <folder> [--overwrite replace|fail] [--skip-existing] [--include-hidden]
          [--skip-processing] [--wait] [--dry-run]
                                   Upload files and folders. A folder keeps its own name under --to.
@@ -699,8 +706,8 @@ async function command_rm(args) {
 	check_workspace_paths(positionals);
 
 	const credentials = load_credentials();
-	// The same request id returns the same job, so a rerun after a lost answer deletes nothing new at
-	// these paths. Print it before the call, so it is there even when the answer is lost.
+	// The request ID protects a retry only while the job record exists.
+	// Print it before the call, so it is there even when the answer is lost.
 	const requestId = values["request-id"] ?? crypto.randomUUID();
 	process.stderr.write(`Request id: ${requestId}\n`);
 	const deleted = await post_json(credentials, "files/delete", {
@@ -803,7 +810,7 @@ async function command_restore(args) {
 			? 1
 			: 0;
 	}
-	// The same request id returns the same jobs, so a rerun after a lost answer does not restore twice.
+	// The last restore job holds the request record for retries.
 	// Print it before the call, so it is there even when the answer is lost.
 	const requestId = values["request-id"] ?? crypto.randomUUID();
 	process.stderr.write(`Request id: ${requestId}\n`);
@@ -849,7 +856,7 @@ async function command_transfer(kind, args) {
 	const folderToMake = toPath !== to ? toPath : toPath.slice(0, toPath.lastIndexOf("/"));
 	if (values.parents && folderToMake) await post_json(credentials, "files/mkdir", { paths: [folderToMake] });
 
-	// The same request id returns the same job, so a rerun after a lost answer does not move twice.
+	// Only the transfer has a request ID. Creating the parent folders is a separate call.
 	// Print it before the call, so it is there even when the answer is lost.
 	const requestId = values["request-id"] ?? crypto.randomUUID();
 	process.stderr.write(`Request id: ${requestId}\n`);
