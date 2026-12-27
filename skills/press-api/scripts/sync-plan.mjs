@@ -354,10 +354,30 @@ export function plan_sync(input) {
 		if (entry) match(row, entry);
 	}
 	// A removed download cannot claim a link from an item that is still here. On return an edit is a new file.
+	function can_return(row, entry) {
+		return entry.kind === "file" && (input.rootLost || entry.busy || entry.hash === row.localHash);
+	}
+	const returning = new Map();
 	for (const row of base.values()) {
 		if (row.here || !row.leaving) continue;
-		const entry = find_moved(row);
-		if (entry && (input.rootLost || entry.busy || entry.hash === row.localHash)) match(row, entry);
+		missing.push(row);
+		if (!byFileId.has(row.fileId)) continue;
+		const folder = folder_path(row.parentId);
+		const entry = folder === undefined ? undefined : entry_at(join_path(folder, row.name));
+		if (entry?.fileId === row.fileId && !owner.has(entry.path) && can_return(row, entry)) {
+			match(row, entry);
+			continue;
+		}
+		if (!returning.has(row.fileId)) returning.set(row.fileId, []);
+		returning.get(row.fileId).push(row);
+	}
+	if (returning.size) {
+		for (const entry of local) {
+			if (owner.has(entry.path)) continue;
+			const rows = returning.get(entry.fileId);
+			const row = rows?.at(-1);
+			if (row && can_return(row, entry)) match(rows.pop(), entry);
+		}
 	}
 
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
