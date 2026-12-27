@@ -685,8 +685,7 @@ async function remove_folder(place, action) {
 }
 
 /**
- * Put new bytes over a file. The path has the old or the new bytes at every moment, also after a crash. Return
- * true when a conflict copy was made.
+ * Put new bytes over a file. The path has the old or the new bytes at every moment, also after a crash.
  *
  * Node cannot look at a file and replace it in one step. A program that puts a new file here right between the two
  * calls below loses it. That takes some microseconds.
@@ -725,14 +724,15 @@ async function replace_file(place, action, download) {
 	// The new bytes are there, so this action worked. When a program holds the old file open for long, or nobody can
 	// read it, `recover_tmp` looks at it in the next round.
 	const isDeleted = await delete_if_unchanged(place, old, action.expect).catch(() => true);
-	if (isDeleted) return false;
+	if (isDeleted) return { hasNew: false };
+	if (place.selectedFile) return { hasNew: false, savedTo: await move_to_safety(place, old, action.path) };
 	// A program wrote between the check and the rename. Its bytes are in the old file, so keep them as a
 	// conflict copy.
 	const name = make_conflict_name(name_of(action.path), "file", place.device, new Date());
 	await give_back(place, old, path.join(path.dirname(full), name)).catch(() => {
 		// It stays in `tmp/`, and `recover_tmp` saves it.
 	});
-	return true;
+	return { hasNew: true };
 }
 
 /**
@@ -764,7 +764,7 @@ export async function do_local_action(place, action, looks, download, syncedHash
 			if (action.expect === null) {
 				await put(place, download.file, full_path(place, target, action.folderFileId));
 			} else {
-				hasNew = await replace_file(place, action, download);
+				({ hasNew, savedTo } = await replace_file(place, action, download));
 			}
 			break;
 		case "rename":
@@ -805,11 +805,11 @@ export async function do_local_action(place, action, looks, download, syncedHash
 	// Sync made this itself, so it is quiet from the start.
 	const full = path.join(place.root, target);
 	const entry = big_stat(full);
-	if (!entry) return { fileId: null, changes, hasNew };
+	if (!entry) return { fileId: null, changes, savedTo, hasNew };
 	const look =
 		action.do === "make-folder"
 			? { kind: "folder", fileId: file_id(entry), since: 0, skippedInside: false }
 			: { kind: "file", ...facts_of(entry), since: 0, ...(await read_content(full, Number(entry.size))) };
 	changes.push({ in: "looks", id: target, row: look });
-	return { fileId: place.fileIds ? look.fileId : null, changes, hasNew };
+	return { fileId: place.fileIds ? look.fileId : null, changes, savedTo, hasNew };
 }

@@ -1590,7 +1590,7 @@ export function after_action(action, done, base, cloud) {
 			return [moved, cloud_row({ ...item, parentId, name })];
 		}
 		case "trash":
-			// The items inside follow with the next plan: their folder is in the Trash now.
+			// The next plan can now check whether the parent is empty.
 			return [forget(id), cloud_row({ ...item, state: "trash" })];
 		default:
 			throw new Error(`Unknown action ${action.do}`);

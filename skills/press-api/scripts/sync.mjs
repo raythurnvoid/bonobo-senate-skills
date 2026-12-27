@@ -317,8 +317,8 @@ export async function sync_folder({
 		if (saved) await check_selection();
 		const isTwoWay = saved ? (saved.twoWay ?? false) : twoWay;
 		if (twoWay && !isTwoWay) {
-			const message = "This folder has a one-way sync, and that cannot change. Nothing was changed.";
-			throw problem("one_way", message + " For a two-way sync, choose a new empty folder with --to.");
+			const target = selectedFile ? "an unused file path" : "a new empty folder";
+			throw problem("one_way", "This sync stays one-way. For a two-way sync, choose " + target + " with --to.");
 		}
 		// A local stop must work even when the key is missing.
 		connecting = true;
@@ -364,7 +364,7 @@ export async function sync_folder({
 				["rootId", "The workspace item at " + source],
 			]) {
 				if (identity[key] === saved.identity[key]) continue;
-				const help = " Use the key and the folder of the last sync, or give another local folder with --to.";
+				const help = " Use the previous key and source, or choose another destination with --to.";
 				const message = what + " is not the one that was synced here before. Nothing was changed.";
 				throw problem("other_source", message + help);
 			}
@@ -392,6 +392,7 @@ export async function sync_folder({
 			place = await open_place(root, destination + STATE_END, settings.device);
 			if (isTwoWay) check_two_way();
 		}
+		place.selectedFile = selectedFile;
 		const about = { identity, rootFileId: place.rootFileId, ...settings };
 		if (!isDeepStrictEqual(saved, about)) state.save([{ in: "about", id: "sync", row: about }]);
 		rootId = identity.rootId;
@@ -594,7 +595,7 @@ export async function sync_folder({
 				wait = Math.max(wait, (look.missingSince ?? look.since) + QUIET_MS - now);
 			}
 			if (wait <= 0 || turn === MAX_WAITS || wait > place.waitMs) {
-				if (missing_file()) stop_sync();
+				await check_selection();
 				return;
 			}
 			process.stderr.write("Waiting " + Math.ceil(wait / 1000) + "s for files that changed just now.\n");

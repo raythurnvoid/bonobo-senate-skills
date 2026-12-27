@@ -6,7 +6,9 @@
 // - Look at the file here and at the item in the cloud right before it, and send only what the plan saw.
 // - When its answer is lost, never send it again. Nobody knows if it ran. The caller reads the cloud and plans again.
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { stat } from "./download-files.mjs";
 import { failure, MAX_ATTEMPTS, storage_url } from "./download.mjs";
 import { changed, file_id_at, is_text_name, open_to_send } from "./sync-files.mjs";
 import { before_action } from "./sync-plan.mjs";
@@ -442,13 +444,12 @@ export function open_sender({
 	async function finish_job({ jobId, refused = [] }, paths, outcomes) {
 		let job = null;
 		// A replay can say isDone even for a failed job.
-		for (let waited = 0, delay = 1000; jobId;) {
+		const deadline = Date.now() + RESULT_MS;
+		for (let delay = 1000; jobId; delay = Math.min(delay * 2, 10_000)) {
 			job = await request("files/jobs/get", { jobId });
-			if (!RUNNING.includes(job?.status) || waited >= RESULT_MS) break;
-			const wait = Math.min(delay, RESULT_MS - waited);
-			await sleep(wait);
-			waited += wait;
-			delay = Math.min(delay * 2, 10_000);
+			const left = deadline - Date.now();
+			if (!RUNNING.includes(job?.status) || left <= 0) break;
+			await sleep(Math.min(delay, left));
 		}
 		const incomplete = job && (job.status !== "succeeded" || job.progress?.skipped);
 		for (const [action, path] of paths) {
@@ -519,6 +520,18 @@ export function open_sender({
 	async function trash(actions) {
 		const outcomes = new Map();
 		const started = await check_selection();
+		// Deleting a sibling changes the immediate folder, even when the root time stays the same.
+		const parents = new Map();
+		for (const action of actions) {
+			if (!action.path?.includes("/")) continue;
+			const folder = path.dirname(path.join(place.root, action.path));
+			if (!parents.has(folder)) parents.set(folder, stat(folder)?.ctimeMs);
+		}
+		function unchanged(stamp) {
+			if (stamp !== started) return false;
+			for (const [folder, time] of parents) if (stat(folder)?.ctimeMs !== time) return false;
+			return true;
+		}
 		const now = await look(actions.map(({ id }) => path_of(id)));
 		const paths = new Map();
 		for (const action of actions) {
@@ -547,7 +560,7 @@ export function open_sender({
 		if (paths.size === 0) return outcomes;
 
 		// More names can disappear while we check the online revisions.
-		if ((await check_selection()) !== started) throw changed(place.root);
+		if (!unchanged(await check_selection())) throw changed(place.root);
 		const targets = [...paths].map(([{ id, kind }, path]) => {
 			// An earlier server rejects this field instead of moving a whole tree to Trash.
 			if (kind === "folder") return { path, nodeId: id, emptyOnly: true };
@@ -564,8 +577,10 @@ export function open_sender({
 			"files/delete",
 			{ paths: targets, requestId: randomUUID() },
 			(stamp) =>
-				stamp === started &&
-				[...paths.keys()].every(({ path, kind, there }) => path === undefined || file_id_at(place, path, kind) === there),
+				unchanged(stamp) &&
+				[...paths.keys()].every(
+					({ path, kind, there }) => path === undefined || file_id_at(place, path, kind) === there,
+				),
 		);
 		if (["invalid_input", "update_required", "conflict"].includes(result?.json?.errorCode)) {
 			for (const action of paths.keys()) outcomes.set(action, { refused: result.json.errorCode });
