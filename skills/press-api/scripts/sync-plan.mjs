@@ -291,11 +291,8 @@ export function plan_sync(input) {
 	const cutOff = new Set();
 	for (const row of base.values()) {
 		if (row.here && !seen.has(row.id)) cutOff.add(row.id);
-		// Sync removed the download but another link may remain. Only its unchanged bytes can rejoin it on return.
-		if (!row.here && row.leaving) {
-			const link = byFileId.get(row.fileId);
-			if (link && (input.rootLost || link.busy || link.hash === row.localHash)) missing.push(row);
-		}
+		// Sync removed the download but another link may remain. Look for its disk ID only.
+		if (!row.here && row.leaving) missing.push(row);
 	}
 	// Folders first. A file is looked for at its path when its folder is found again.
 	for (const kind of cutOff.size > 0 ? ["folder", "file"] : []) {
@@ -959,6 +956,12 @@ export function plan_sync(input) {
 		const item = cloud.get(id);
 		const path = entry.path;
 
+		// Only the unchanged link can stand for the download. An edit gets its own file.
+		if (!row.here && entry.hash !== row.localHash) {
+			rowActions.push({ do: "settle", id, patch: notHere });
+			continue;
+		}
+
 		if (row.writing) {
 			const { version, hash, revision, syncedPath } = row.writing;
 			const written = {
@@ -1017,6 +1020,8 @@ export function plan_sync(input) {
 			else if (possible) stuck.add(id);
 			else homeless.add(id);
 			if (row.localPlace?.parked || spot.skipped) notes.push({ why: "name-taken", id, path });
+			// Until the link returns to its folder, its temporary name cannot identify the download.
+			if (!row.here) continue;
 		}
 
 		if (entry.kind === "file" && item.state === "ready") {
