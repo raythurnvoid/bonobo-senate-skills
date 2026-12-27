@@ -815,7 +815,12 @@ export async function sync_folder({ origin, source, destination, device, exclude
 		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 		// Leave counts saved by older clients alone. They have no target IDs.
 		const now = hours.find((each) => each.hour === hour && each.targets) ?? { deletes: 0, sends: 0, targets: [] };
-		const row = { hour, deletes: now.deletes + deletes, sends: now.sends + sends, targets: [...now.targets, ...targets] };
+		const row = {
+			hour,
+			deletes: now.deletes + deletes,
+			sends: now.sends + sends,
+			targets: [...now.targets, ...targets],
+		};
 		return [{ in: "about", id: "sent", row: [...hours.filter((each) => each !== now), row] }];
 	}
 
