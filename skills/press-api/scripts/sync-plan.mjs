@@ -214,7 +214,10 @@ export function plan_sync(input) {
 		// files must not land in an open folder because two folders changed their names.
 		if (row.kind === "folder") return isKnown || isElsewhere;
 
-		if (hash === row.writing?.hash || !(isKnown || row.leaving)) return false;
+		if (hash === row.writing?.hash) return false;
+		// After access loss keep the original that is still on disk and the new file at its old path.
+		if (input.rootLost && row.own && byFileId.has(row.fileId)) return true;
+		if (!(isKnown || row.leaving)) return false;
 		const gone = gone_as(row.id);
 		// The user put another file that sync knows at the path of a file that is gone. When it has the unchanged bytes of
 		// the file that is gone, it must go like that one. But two files can have the same bytes from the start.
@@ -486,10 +489,12 @@ export function plan_sync(input) {
 		}
 	}
 	const lostPaths = new Set();
+	const extraLinks = new Set();
 	const copyById = new Map();
 	for (const entry of local) {
 		if (entry.kind !== "file" || entry.fileId == null) continue;
 		if (!owner.has(entry.path) && downloads.has(entry.fileId + " " + entry.hash)) {
+			extraLinks.add(entry.fileId);
 			lostPaths.add(entry.path);
 			if (!entry_held(entry)) diskActions.push({ do: "remove", path: entry.path, ...must_find(entry) });
 			continue;
@@ -914,7 +919,11 @@ export function plan_sync(input) {
 				const isTrash = state === "trash" || inTrash.get(id);
 				const { path } = entry;
 				if (next === undefined || isTrash === false) {
-					diskActions.push({ do: "remove", id, path, ...must_find(entry) });
+					// An extra link that failed to leave can be the last name of this download.
+					if (input.rootLost && is_left({ do: "remove", path })) continue;
+					const action = { do: "remove", id, path, ...must_find(entry) };
+					if (extraLinks.has(entry.fileId)) action.keepOrigin = true;
+					diskActions.push(action);
 					continue;
 				}
 				replacing.add(next);
@@ -1437,7 +1446,7 @@ export function after_action(action, done, base, cloud) {
 			return [forget(id)];
 		case "remove":
 		case "to-safety":
-			return row ? [forget(id)] : [];
+			return row && !action.keepOrigin ? [forget(id)] : [];
 		case "settle":
 			return [base_row({ ...row, ...action.patch })];
 		case "join": {
