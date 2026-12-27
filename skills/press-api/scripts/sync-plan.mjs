@@ -621,7 +621,8 @@ export function plan_sync(input) {
 		const parentId = folder_id(path);
 		const name = name_of(path);
 		if (parentId === item.parentId && name === item.name) {
-			return { go: same_place(row, item) && !row.localPlace ? "stay" : "settle" };
+			// Record a returned download before a newer cloud version replaces its file on disk.
+			return { go: row.here && same_place(row, item) && !row.localPlace ? "stay" : "settle" };
 		}
 
 		// Sync moved it, or it stopped before a move was saved. This is no rename by the user.
@@ -1007,7 +1008,7 @@ export function plan_sync(input) {
 		}
 		if (wish.go === "settle") {
 			const { parentId, name } = item;
-			rowActions.push({ do: "settle", id, patch: { parentId, name, localPlace: null, leaving: false } });
+			rowActions.push({ do: "settle", id, patch: { parentId, name, localPlace: null, here: true, leaving: false } });
 			continue;
 		}
 		if (wish.go === "keep-name") {
