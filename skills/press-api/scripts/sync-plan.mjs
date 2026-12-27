@@ -289,11 +289,7 @@ export function plan_sync(input) {
 	// A row can be cut off from the tree: its folder has no row any more, or two folders change places and each row
 	// names the other one as its folder. Nobody deleted these items on purpose, so never send them to the Trash.
 	const cutOff = new Set();
-	for (const row of base.values()) {
-		if (row.here && !seen.has(row.id)) cutOff.add(row.id);
-		// Sync removed the download but another link may remain. Look for its disk ID only.
-		if (!row.here && row.leaving) missing.push(row);
-	}
+	for (const row of base.values()) if (row.here && !seen.has(row.id)) cutOff.add(row.id);
 	// Folders first. A file is looked for at its path when its folder is found again.
 	for (const kind of cutOff.size > 0 ? ["folder", "file"] : []) {
 		for (const id of cutOff) {
@@ -356,6 +352,12 @@ export function plan_sync(input) {
 		if (row.kind !== "file" || at.has(row.id) || waitingLinks.has(row.id)) continue;
 		const entry = find_moved(row);
 		if (entry) match(row, entry);
+	}
+	// A removed download cannot claim a link from an item that is still here. On return an edit is a new file.
+	for (const row of base.values()) {
+		if (row.here || !row.leaving) continue;
+		const entry = find_moved(row);
+		if (entry && (input.rootLost || entry.busy || entry.hash === row.localHash)) match(row, entry);
 	}
 
 	// Leave an item alone while its place on the disk is not sure: a folder that cannot be read, a file
@@ -955,12 +957,6 @@ export function plan_sync(input) {
 		if (!entry) continue;
 		const item = cloud.get(id);
 		const path = entry.path;
-
-		// Only the unchanged link can stand for the download. An edit gets its own file.
-		if (!row.here && entry.hash !== row.localHash) {
-			rowActions.push({ do: "settle", id, patch: notHere });
-			continue;
-		}
 
 		if (row.writing) {
 			const { version, hash, revision, syncedPath } = row.writing;
