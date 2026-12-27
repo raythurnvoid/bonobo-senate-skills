@@ -260,7 +260,8 @@ export async function sync_folder({
 		const entry = stat(destination);
 		if (entry && !entry.isFile()) throw problem("unsafe_path", "Choose a regular file: " + destination);
 		const row = state.base.get(state.about.get("sync").identity.rootId);
-		return !entry && row?.here && !row.leaving;
+		// Replacing an existing file never removes its name. An interrupted first download can still be missing.
+		return !entry && row?.here && (!row.leaving || (row.writing && row.localHash !== null));
 	}
 
 	async function check_selection() {
@@ -576,12 +577,16 @@ export async function sync_folder({
 	async function read_local() {
 		const started = check_root();
 		for (let turn = 0; ; turn++) {
+			await check_selection();
 			const now = Date.now();
-			check_root();
 			const scan = await scan_folder(place.root, state.looks, now, skipped, selectedFile);
 			const changed = check_root() !== started;
 			// More names disappearing while we scan can mean a recursive removal is still in progress.
-			if (settings.twoWay && scan.changes.some(({ row }) => row?.missingSince !== undefined && (changed || turn > 0))) {
+			if (
+				settings.twoWay &&
+				!selectedFile &&
+				scan.changes.some(({ row }) => row?.missingSince !== undefined && (changed || turn > 0))
+			) {
 				throw problem("changed", "The folder changed while sync was checking removals. Run sync again.");
 			}
 			state.save(scan.changes);
@@ -890,7 +895,7 @@ export async function sync_folder({
 	const recent_sends = () => (state.about.get("sent") ?? []).filter(({ hour }) => hour > Date.now() - 24 * HOUR_MS);
 
 	function sent_counts(sends, deletes, targets = [], hours = recent_sends()) {
-		if (deletes + sends === 0 || accepted.has(deletes ? "mass-delete" : "many-sends")) return [];
+		if (deletes + sends === 0) return [];
 		const hour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 		// Leave counts saved by older clients alone. They have no target IDs.
 		const now = hours.find((each) => each.hour === hour && each.targets) ?? { deletes: 0, sends: 0, targets: [] };
@@ -1050,14 +1055,7 @@ export async function sync_folder({
 			const is_accepted = ({ ask, files }) => asked.some((old) => old.ask === ask && files <= old.files);
 			const confirmed = yes ? plan.asks.filter(is_accepted).map(({ ask }) => ask) : [];
 			if (confirmed.length > 0 && confirmed.length === plan.asks.length) {
-				// Accepting uploads must never clear a delete warning or its count.
 				for (const ask of confirmed) accepted.add(ask);
-				const counts = recent_sends().map((row) => ({
-					...row,
-					...(accepted.has("mass-delete") ? { deletes: 0, targets: [] } : {}),
-					...(accepted.has("many-sends") ? { sends: 0 } : {}),
-				}));
-				state.save([{ in: "about", id: "sent", row: counts }]);
 				plan = plan_sync({ ...input, confirmed });
 			}
 			if (plan.actions.length === 0) return { ...plan, ...tree, notes: [...plan.notes, ...online.values()] };
@@ -1073,7 +1071,18 @@ export async function sync_folder({
 	 */
 	function report_sends({ unsent, waiting, asks }) {
 		const about = (id, row) => ({ in: "about", id, row });
-		state.save([about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)]);
+		const changes = [about("asks", asks.length > 0 ? asks : null), about("unsent", unsent || null)];
+		// Count earlier batches until the last plan. A rescan can find more than the user approved.
+		for (const { ask } of asks) accepted.delete(ask);
+		if (accepted.size > 0) {
+			const counts = recent_sends().map((row) => ({
+				...row,
+				...(accepted.has("mass-delete") ? { deletes: 0, targets: [] } : {}),
+				...(accepted.has("many-sends") ? { sends: 0 } : {}),
+			}));
+			changes.push(about("sent", counts));
+		}
+		state.save(changes);
 		report.waiting = waiting;
 		const messages = [];
 		for (const { kind, status, progress, errorMessage, refused } of new Set(unfinished.values())) {

@@ -524,8 +524,13 @@ export function open_sender({
 		const parents = new Map();
 		for (const action of actions) {
 			if (!action.path?.includes("/")) continue;
-			const folder = path.dirname(path.join(place.root, action.path));
-			if (!parents.has(folder)) parents.set(folder, stat(folder)?.ctimeMs);
+			let folder = path.dirname(path.join(place.root, action.path));
+			while (folder !== place.root && !parents.has(folder)) {
+				const entry = stat(folder);
+				parents.set(folder, entry?.ctimeMs);
+				if (entry) break;
+				folder = path.dirname(folder);
+			}
 		}
 		function unchanged(stamp) {
 			if (stamp !== started) return false;
