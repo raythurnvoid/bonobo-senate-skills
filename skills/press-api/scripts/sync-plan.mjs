@@ -326,8 +326,17 @@ export function plan_sync(input) {
 		for (const [entry, row] of byEntry) if (row) match(row, entry);
 		const left = entries.filter((entry) => !owner.has(entry.path));
 		const lost = rows.filter((row) => !at.has(row.id));
+		if (!left.length || !lost.length) continue;
 		if (left.length === 1 && lost.length === 1) match(lost[0], left[0]);
-		else if (twoWay && !input.rootLost && left.length && lost.length && lost.every((row) => !gone_as(row.id))) {
+		else if (input.rootLost) {
+			// All these names share one file. Use each saved origin once, keeping local work first.
+			const file = left[0];
+			for (const keep of [true, false]) {
+				for (const row of lost) {
+					if (left.length && keep_on_loss(row, file) === keep) match(row, left.pop());
+				}
+			}
+		} else if (twoWay && lost.every((row) => !gone_as(row.id))) {
 			// Several names changed together. Do not send a guessed move or delete.
 			for (const row of lost) waitingLinks.add(row.id);
 			for (const entry of left) {
@@ -468,14 +477,27 @@ export function plan_sync(input) {
 	// Files with the id of a lost file at another place: the user renamed that file and wrote a new one with its name, or
 	// put it over another file. Or it is a conflict copy, and the access was lost before the new version was here. These
 	// bytes must go too. Only the row of the lost file can tell, so the row stays until its copy is gone.
+	// A user can add more links to a download between syncs. Remove only known, unchanged copies.
+	const downloads = new Set();
+	if (input.rootLost) {
+		for (const [id, entry] of at) {
+			const row = base.get(id);
+			if (row.own === false && row.fileId === entry.fileId) downloads.add(row.fileId + " " + row.localHash);
+		}
+	}
+	const lostPaths = new Set();
 	const copyById = new Map();
 	for (const entry of local) {
 		if (entry.kind !== "file" || entry.fileId == null) continue;
+		if (!owner.has(entry.path) && downloads.has(entry.fileId + " " + entry.hash)) {
+			lostPaths.add(entry.path);
+			if (!entry_held(entry)) diskActions.push({ do: "remove", path: entry.path, ...must_find(entry) });
+			continue;
+		}
 		// Two hard links have one id. Each one belongs to its own row.
 		if (base.get(owner.get(entry.path))?.fileId !== entry.fileId) copyById.set(entry.fileId, entry);
 	}
 	const lostCopies = new Map();
-	const lostPaths = new Set();
 	for (const [id, row] of base) {
 		if (row.kind !== "file" || standing(id) !== "away") continue;
 		if (leftAlone.has(id) && gone_as(id, true) !== "away") continue;
@@ -483,8 +505,10 @@ export function plan_sync(input) {
 		if (!copy || copy === at.get(id) || lostPaths.has(copy.path)) continue;
 		lostCopies.set(id, copy);
 		lostPaths.add(copy.path);
+	}
+	for (const file of lostPaths) {
 		// A new folder around it must not go to the safety folder with this copy inside.
-		for (let path = parent_of(copy.path); path !== "" && !owner.has(path); path = parent_of(path)) notAlone.add(path);
+		for (let path = parent_of(file); path !== "" && !owner.has(path); path = parent_of(path)) notAlone.add(path);
 	}
 
 	// The user can put a file over another known file. Then two rows have its file id. Clear the id of the old
