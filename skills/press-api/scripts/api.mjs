@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.14.2";
+const VERSION = "1.15.0";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -65,15 +65,16 @@ Files:
                                   first, then empty folders. New or changed files can bring their folder back.
                                   If an older sync cannot tell which files you made, keep the folder and its state.
                                   Sync to a new empty folder. Compare contents and recover only work you know is yours.
-                                  It sends only while no other person can open the workspace. One public link or
-                                  one private space stops all sends. Then the report says why, and your changes wait in
-                                  <dir>. Downloads go on, except for files that you renamed or moved there.
-                                  A private space in the Trash also stops sending. Use a workspace without private
-                                  spaces, or delete the space for ever. Nobody can undo a delete for ever.
+                                  It sends only while no other person can open the workspace. One public link stops
+                                  all sends. Then the report says why, and your changes wait in <dir>. Downloads go
+                                  on, except for files that you renamed or moved there.
+                                  A private space next to the synced folder changes nothing. Sync of / stops while a
+                                  private space is inside, because its texts could go to an open folder. Sync one open
+                                  folder, or leave the space out with --exclude <name>. When the folder already has
+                                  copies from a private space, start again with a new empty folder. If you sync a
+                                  private space itself, nothing is sent.
                                   Private uploads check sharing again before publishing. Plugins and service accounts
-                                  with workspace access can still read saved files. If you delete a private space
-                                  for ever while a changed copy of its file still waits here, the
-                                  copy can go into an open folder, and a plugin with the whole workspace can read it.
+                                  with workspace access can still read saved files.
                                   Text files are .md .txt .log .html .htm .json .jsonc .yaml .yml .toml .ini .csv .tsv
                                   .css .js .cjs .mjs .jsx .ts .tsx .sh .sql. Every other file, for example a PDF, an
                                   image, .py or .xml, is sent one time, when it is new. Its later changes are not sent.

@@ -1,5 +1,6 @@
 // One round of a sync: make a local folder equal to a cloud folder. One-way: nothing is sent to the cloud. Two-way: the
-// changes of the user go to the cloud too, but only while no other person can open the workspace.
+// changes of the user go to the cloud too, but only while no other person can open the workspace, and never together
+// with a private space.
 //
 // `sync-plan.mjs` decides what to do, `sync-files.mjs` does it on the disk, `sync-send.mjs` in the cloud, and
 // `sync-state.mjs` remembers it.
@@ -72,13 +73,11 @@ const NEVER_SENT = ["bad-name", "empty", "not-text", "text-too-big", "read-only"
 // Agents on this computer follow these files, and other people can write them.
 const AGENT_FILE = /(?:^|\/)(?:agents\.md|\.agents\/.+|[^/]+\.(?:sh|ps1|bat|cmd|[cm]?js|ts|py))$/iu;
 
-// Why the server says that another person can open the workspace.
+// Why the server says that another person can open the workspace, or that the item is in a private space.
 const SHARED = {
 	not_personal: "it is not in your personal organization, so other people can be invited",
 	public_link: "a file in it has a public link",
-	restricted_folder:
-		"it has a private space. One in the Trash counts too: use a workspace without private spaces, or delete the space " +
-		"for ever. Nobody can undo a delete for ever",
+	restricted_folder: "an item that you changed is in a private space, and sync sends nothing there",
 };
 
 function is_state_folder(folder) {
@@ -512,6 +511,56 @@ export async function sync_folder({
 	}
 
 	/**
+	 * Keep a two-way sync away from private spaces. A text from a space can come back as a new file in another folder,
+	 * for example as a copy. The server cannot see where a new text came from, so sync must not read the space at all.
+	 *
+	 * Call it before anything from this list is downloaded or sent.
+	 */
+	function check_private_spaces(items) {
+		const spaces = settings.twoWay ? [...items.values()].filter((item) => item.restricted) : [];
+		// Old copies are here when the folder became private after a sync, or when an older version of sync read it.
+		const known = new Map(spaces.map(({ id }) => [id, true]));
+		function is_in_space(id) {
+			if (known.has(id)) return known.get(id);
+			// After a stop, two folders can name each other as parent.
+			known.set(id, false);
+			const row = state.base.get(id);
+			const answer = row !== undefined && is_in_space(row.parentId);
+			known.set(id, answer);
+			return answer;
+		}
+		const hasCopies = [...state.base.values()].some(
+			(row) => row.kind === "file" && (row.here || row.writing) && is_in_space(row.id),
+		);
+		// A skipped space is never downloaded.
+		const open = spaces.filter((item) => !item.hidden);
+		if (open.length === 0 && !hasCopies) return;
+
+		const names = (list) => list.map(({ name }) => JSON.stringify(name)).join(", ");
+		// New --exclude names replace the old ones, so name all of them.
+		const excluded = [...new Set([...settings.exclude, ...open.map(({ name }) => name)])];
+		const options = excluded.map((name) => "--exclude " + JSON.stringify(name)).join(" ");
+		throw problem(
+			"private_space",
+			hasCopies
+				? destination +
+						" has copies from a private space: " +
+						names(spaces) +
+						". A two-way sync cannot use this folder any more, because these texts could go to an open folder. Keep it " +
+						"and its state folder until you have your changes. Start again with a new empty folder. Sync one open " +
+						"folder, or add " +
+						options +
+						"."
+				: "There is a private space here: " +
+						names(open) +
+						". A two-way sync does not read private spaces, because their texts could go to an open folder. Sync one " +
+						"open folder, or run the same command with " +
+						options +
+						". That skips every item with this name.",
+		);
+	}
+
+	/**
 	 * The path of an item in the cloud, relative to the synced folder.
 	 */
 	function cloud_path(id) {
@@ -561,6 +610,7 @@ export async function sync_folder({
 		if (isUnsure) items = new Map([...items, ...(await list_cloud())]);
 		for (const item of kept) if (!items.has(item.id)) items.set(item.id, item);
 		items = connected(items);
+		check_private_spaces(items);
 
 		const changes = [];
 		for (const [id, item] of items) {
@@ -1116,7 +1166,10 @@ export async function sync_folder({
 		if (all?.code === "shared") {
 			const why = SHARED[all.reason] ?? "another person can open something in it";
 			messages.push(
-				"Sync sends your changes only while no other person can open the workspace. Now " + why + ".",
+				"Sync sends your changes only outside private spaces, and only while no other person can open the workspace. " +
+					"Now " +
+					why +
+					".",
 				sent > 0 ? "Sync stopped sending. Changes sent before that: " + sent + "." : "Nothing was sent.",
 				"Downloads go on, except for files that you renamed or moved here.",
 			);

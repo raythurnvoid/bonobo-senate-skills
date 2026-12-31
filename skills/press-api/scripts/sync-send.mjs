@@ -1,8 +1,9 @@
 // The cloud side of a two-way sync: send some local changes, and say for each one what became of it.
 //
 // Three rules hold for every call that changes something:
-// - It asks the server to refuse the change when another person can open the workspace (`unsharedOnly`). The server
-//   decides this at the moment of the change. An answer from before is not enough: somebody can share a folder just now.
+// - It asks the server to refuse the change when another person can open the workspace, or when the item is in a private
+//   space (`unsharedOnly`). The server decides this at the moment of the change. An answer from before is not enough:
+//   somebody can share a folder just now.
 // - Look at the file here and at the item in the cloud right before it, and send only what the plan saw.
 // - When its answer is lost, never send it again. Nobody knows if it ran. The caller reads the cloud and plans again.
 import { createHash, randomUUID } from "node:crypto";

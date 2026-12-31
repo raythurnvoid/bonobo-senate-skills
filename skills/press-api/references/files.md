@@ -10,7 +10,8 @@ Run the same command again when you want to sync. Each command runs once. Use No
 
 - Use `sync /notes --to ./notes` to follow a folder. One-way sync only downloads. A missing child can come back. For two-way sync start with `sync /notes --to ./notes --two-way` and an empty local folder.
 - Use `sync /notes/a.md --to ./a.md --two-way` to follow just one existing online file. Give the full local file name. Choose a new path outside other syncs. You can use another local name. Siblings stay out. An editor can replace the file when saving. An online replacement with a different ID stops the round. Check the original file before you start again.
-- Two-way sync needs a personal key with list, download and write access. Writes need a private workspace in your personal organization. Sync checks permissions when sending. Downloads can still work when a change is refused. The first run sets the mode. Leave out `--two-way` for one-way sync.
+- Two-way sync needs a personal key with list, download and write access. Writes need a workspace in your personal organization that nobody else can open. Sync checks permissions when sending. Downloads can still work when a change is refused. The first run sets the mode. Leave out `--two-way` for one-way sync.
+- Two-way sync does not read private spaces. A private space next to the synced folder changes nothing. A two-way sync of `/` stops with `private_space` while a private space is inside. Sync one open folder, or leave the space out with `--exclude <name>`. New `--exclude` names replace the old ones, and a name is skipped at every depth. If the folder already has copies from a private space, sync stops too: keep your changes and start again with a new empty folder. If you sync a private space itself, nothing is sent.
 - Two-way sync sends edits to editable text files. Save nonempty UTF-8 text up to 900,000 bytes. It cannot update a stored file such as a PDF. If both copies change, check the report. For a selected file, the online version takes the local name and your edit goes to `<local path>.bonobo-sync/safety`. Inside a folder, a conflict copy can also sync under a new name.
 - Removing the selected local file or folder ends that sync when the client sees it missing. A different folder at the same path also stops it. The online item and its contents stay. Putting the old selection back or using `--yes` does not restart it. A file replaced between runs looks like a save.
 - Inside a two-way folder, removing a child sends it to Trash. This includes the last child. Removing a nested folder sends known, unchanged children first and empty folders last. Another person's new or edited file can bring its folder back. Review partial results and run again. A large Move or Trash job can continue after the command exits.
@@ -71,11 +72,12 @@ When it refuses, nothing is changed. The answer is 409 `shared` with a `reason`:
 | --- | --- | --- |
 | `not_personal` | The workspace is not in your personal organization, so other people can be invited | Use a key from a workspace of your personal organization |
 | `public_link` | A file in the workspace has a public link | Turn the link off |
-| `restricted_folder` | The workspace has a private space, maybe in the Trash | Use a workspace without private spaces, or delete the space permanently |
+| `restricted_folder` | This item, or the folder it goes to, is in a private space | Use a folder outside private spaces |
 
-- The answer never says which file or folder it is.
+- For `public_link`, the answer does not say which file has the link. For `restricted_folder`, the message names the item. Private spaces next to it do not matter.
+- The server cannot see where a new text came from. So never read a private space and write to an open folder with the same script.
 - 409 `not_ready` or `move_busy`: a folder above is moving to the Trash, or a move is running in the workspace. Wait a few seconds and send it again.
-- `files/write-many` answers 200 and lists each refused file in `errors`, with its `reason`. `files/move` and `files/delete` refuse the whole request. If the workspace gets a private space or a public link while their job runs, the job lists the item in `refused`, with `errorCode: "shared"` and no `reason`.
+- `files/write-many` answers 200 and lists each refused file in `errors`, with its `reason`. `files/move` and `files/delete` refuse the whole request. If the item goes into a private space, or the workspace gets a public link, while their job runs, the job lists the item in `refused`, with `errorCode: "shared"` and no `reason`.
 - A Move checks again when saving. A delete checks again for each named item. Items already in Trash stay there.
 - A plugin or a service account with access to the **whole** workspace does not count: you gave it this right.
 - A later share can show a saved file. A protected upload stays private until completion.
