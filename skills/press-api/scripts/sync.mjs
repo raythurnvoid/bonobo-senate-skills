@@ -205,6 +205,8 @@ export async function sync_folder({
 	// How often the cloud was not as the plan saw it, by item.
 	const againCounts = new Map();
 	let isCloudOld = false;
+	// Files that were at another place when their download started. Read the cloud again one time for each of them.
+	const movedIds = new Set();
 	const accepted = new Set();
 	let cloudReads = 0;
 	let sent = 0;
@@ -335,6 +337,20 @@ export async function sync_folder({
 			rootError = error;
 			return null;
 		});
+		if (isTwoWay && firstItem && source !== "/") {
+			// Private spaces are only at the top of a workspace. Never read one here: the synced folder can move out of it
+			// later, and then a copy of a private text would go to an open folder.
+			const top = "/" + source.split("/")[1];
+			const item = top === source ? firstItem : (await request("files/stat", { paths: [top] }))?.items?.[0]?.item;
+			if (item?.restricted) {
+				throw problem(
+					"private_space",
+					JSON.stringify(top) +
+						" is a private space. A two-way sync does not read private spaces, because their texts could go to an open " +
+						"folder. Nothing was changed. Use a one-way sync: leave out --two-way and choose an unused path with --to.",
+				);
+			}
+		}
 		const identity = { ...caller, rootId: firstItem?.nodeId ?? saved.identity.rootId };
 		if (!saved && firstItem.kind === "file") selectedFile = path.basename(destination);
 		settings = {
@@ -514,42 +530,48 @@ export async function sync_folder({
 	 * Keep a two-way sync away from private spaces. A text from a space can come back as a new file in another folder,
 	 * for example as a copy. The server cannot see where a new text came from, so sync must not read the space at all.
 	 *
-	 * Call it before anything from this list is downloaded or sent.
+	 * Call it before anything from this list is downloaded or sent, and before the list is saved.
 	 */
 	function check_private_spaces(items) {
-		const spaces = settings.twoWay ? [...items.values()].filter((item) => item.restricted) : [];
-		// Old copies are here when the folder became private after a sync, or when an older version of sync read it.
-		const known = new Map(spaces.map(({ id }) => [id, true]));
-		function is_in_space(id) {
+		if (!settings.twoWay) return;
+		const is_space = (item) => item.restricted;
+		// Old copies are here when an older version of sync read the space. Look also at the spaces of the last list: a
+		// space can be deleted now, and a copy of its text can still be here under another name.
+		const known = new Map([...state.cloud.values(), ...items.values()].filter(is_space).map((item) => [item.id, item]));
+		function space_of(id) {
 			if (known.has(id)) return known.get(id);
 			// After a stop, two folders can name each other as parent.
-			known.set(id, false);
+			known.set(id, null);
 			const row = state.base.get(id);
-			const answer = row !== undefined && is_in_space(row.parentId);
-			known.set(id, answer);
-			return answer;
+			const space = row === undefined ? null : space_of(row.parentId);
+			known.set(id, space);
+			return space;
 		}
-		const hasCopies = [...state.base.values()].some(
-			(row) => row.kind === "file" && (row.here || row.writing) && is_in_space(row.id),
+		// Count the folder of the space too. Its files can be gone, and their rows with them.
+		const copied = new Set(
+			[...state.base.values()]
+				.filter((row) => row.here || row.writing)
+				.map((row) => space_of(row.id))
+				.filter(Boolean),
 		);
 		// A skipped space is never downloaded.
-		const open = spaces.filter((item) => !item.hidden);
-		if (open.length === 0 && !hasCopies) return;
+		const open = [...items.values()].filter((item) => is_space(item) && !item.hidden);
+		if (open.length === 0 && copied.size === 0) return;
 
-		const names = (list) => list.map(({ name }) => JSON.stringify(name)).join(", ");
+		const names = (list) => [...list].map(({ name }) => JSON.stringify(name)).join(", ");
 		// New --exclude names replace the old ones, so name all of them.
 		const excluded = [...new Set([...settings.exclude, ...open.map(({ name }) => name)])];
 		const options = excluded.map((name) => "--exclude " + JSON.stringify(name)).join(" ");
 		throw problem(
 			"private_space",
-			hasCopies
+			copied.size > 0
 				? destination +
 						" has copies from a private space: " +
-						names(spaces) +
+						names(copied) +
 						". A two-way sync cannot use this folder any more, because these texts could go to an open folder. Keep it " +
 						"and its state folder until you have your changes. Start again with a new empty folder. Sync one open " +
-						"folder, or add " +
-						options +
+						"folder" +
+						(options ? ", or add " + options : "") +
 						"."
 				: "There is a private space here: " +
 						names(open) +
@@ -799,13 +821,19 @@ export async function sync_folder({
 						if (!link?.url || !Number.isFinite(link.expiresAt) || typeof link.contentVersion !== "string") {
 							throw failure("sign", "invalid_response", "Incomplete download link.");
 						}
+						const syncedPath = selectedFile ? source : (source === "/" ? "/" : source + "/") + cloud_path(action.id);
+						// The file moved after the list. Its new folder can be a private space, so never load it for the old place.
+						if (link.revisionPath && link.revisionPath !== syncedPath) {
+							isCloudOld = true;
+							if (movedIds.has(action.id)) {
+								leave(action, problem("changed", "The file moved again during sync."), "not-downloaded");
+							}
+							movedIds.add(action.id);
+							continue;
+						}
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
-						// A move can change the path between the list and the signed download.
-						const syncedPath =
-							link.revisionPath ??
-							(selectedFile ? source : (source === "/" ? "/" : source + "/") + cloud_path(action.id));
 						const revision = link.revisionPath ? link.revision : undefined;
 						downloads.set(action.id, { ...saved, version: link.contentVersion, revision, syncedPath });
 						report.bytes += saved.size;

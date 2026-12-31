@@ -71,8 +71,8 @@ Files:
                                   A private space next to the synced folder changes nothing. Sync of / stops while a
                                   private space is inside, because its texts could go to an open folder. Sync one open
                                   folder, or leave the space out with --exclude <name>. When the folder already has
-                                  copies from a private space, start again with a new empty folder. If you sync a
-                                  private space itself, nothing is sent.
+                                  copies from a private space, start again with a new empty folder. For a private
+                                  space itself, use a one-way sync.
                                   Private uploads check sharing again before publishing. Plugins and service accounts
                                   with workspace access can still read saved files.
                                   Text files are .md .txt .log .html .htm .json .jsonc .yaml .yml .toml .ini .csv .tsv
