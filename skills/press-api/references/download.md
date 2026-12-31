@@ -10,7 +10,7 @@ node scripts/api.mjs download /notes --to ./notes --resume
 
 In Git Bash on Windows, set `MSYS_NO_PATHCONV=1` so the shell passes the workspace path unchanged.
 
-Use a personal or service account key with `files:list` and `files:download`. Run `status` to check the workspace before starting. A guest should start at the folder shared with them. The download copies its contents and empty folders into the destination.
+Use a personal or service account key with `files:list` and `files:download`. Run `status` to check the workspace before starting. A guest should start at the folder of their space. The download copies its contents and empty folders into the destination.
 
 The command shows progress and retries on stderr. Stdout holds one JSON result. Status reads the last local progress record, even offline. Keep the sibling `<destination>.bonobo-download` directory to resume. It holds private file names and error history. The `errors` field gives the full path to the JSON Lines log. Each line records a path, stage, time, attempt, code, message and whether a retry was planned. Where available it includes the HTTP status. Earlier attempts stay in the log after success.
 

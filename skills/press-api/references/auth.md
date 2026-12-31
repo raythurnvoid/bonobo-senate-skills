@@ -19,13 +19,13 @@ These short names are used in the [route index](route-index.md).
 | Registered service | Publisher's registered service secret | Only the identity/access contracts that also prove the required connection or frame. |
 | App session | App-user JWT | Browser/system routes. A public API key cannot replace it. |
 
-Files scopes describe the operation: `files:list`, `files:read`, `files:write`, `files:download`, `files:permissions`, and `files:read-only`. Each target still has an access check. A guest without workspace-wide Files read can open an exact shared path. Listing `/` can return 403 while that path works. A service key uses the account's grants, not the sponsor's file access.
+Files scopes describe the operation: `files:list`, `files:read`, `files:write`, `files:download`, `files:permissions`, and `files:read-only`. Each target still has an access check. A guest without workspace-wide Files read can open the path of a private space they are in. Listing `/` can return 403 while that path works. A service key uses the account's grants, not the sponsor's file access.
 
 Personal keys may also have `files:publish`, `plugin_data:read`, `plugin_data:write`, and `ai_chat:read`. These start unchecked. `files:publish` turns the public flag of an image or video file on or off. `ai_chat:read` reads only the key user's own AI conversations in that workspace, including when that user is a guest. No service key, plugin token, or short grant receives either scope. Existing keys do not gain new scopes automatically.
 
 Each person chooses saved files, folders or **Whole workspace** in **My file permissions**
 for a plugin installation. Whole workspace covers the root and current and future
-open files. Restricted folders need separate consent. Plugin credentials
+open files. Private spaces need separate consent. Plugin credentials
 use the applied Can view / Can edit level.
 Access updates apply in background steps. Calls keep the current applied level until
 its step finishes. Account grants and owner rights do not add plugin access.

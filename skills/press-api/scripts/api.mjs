@@ -15,7 +15,7 @@ const SCRIPT = `node "${fileURLToPath(import.meta.url)}"`;
 
 // Keep this equal to metadata.version in ../SKILL.md, so a user can tell whether a copy is current.
 // The skill test in the Bonobo Senate repo checks that the two match.
-const VERSION = "1.14.0";
+const VERSION = "1.14.1";
 
 const USAGE = `Usage: node api.mjs <command> [options]. Workspace paths start with /. Skill version ${VERSION}.
 
@@ -65,14 +65,13 @@ Files:
                                   first, then empty folders. New or changed files can bring their folder back.
                                   If an older sync cannot tell which files you made, keep the folder and its state.
                                   Sync to a new empty folder. Compare contents and recover only work you know is yours.
-                                  It sends only while no other person can open the workspace. One public link, one
-                                  restricted folder, or one folder that is shared on its own, also with a plugin, stops
-                                  all sends. Then the report says why, and your changes wait in <dir>. Downloads go on,
-                                  except for files that you renamed or moved there.
-                                  A restricted folder in the Trash also stops sending. Restore it and open it for
-                                  everyone, or delete it for ever. Restoring is safer: nobody can undo a delete for ever.
+                                  It sends only while no other person can open the workspace. One public link or
+                                  one private space stops all sends. Then the report says why, and your changes wait in
+                                  <dir>. Downloads go on, except for files that you renamed or moved there.
+                                  A private space in the Trash also stops sending. Use a workspace without private
+                                  spaces, or delete the space for ever. Nobody can undo a delete for ever.
                                   Private uploads check sharing again before publishing. Plugins and service accounts
-                                  with workspace access can still read saved files. If you delete a restricted folder
+                                  with workspace access can still read saved files. If you delete a private space
                                   for ever while a changed copy of its file still waits here, the
                                   copy can go into an open folder, and a plugin with the whole workspace can read it.
                                   Text files are .md .txt .log .html .htm .json .jsonc .yaml .yml .toml .ini .csv .tsv

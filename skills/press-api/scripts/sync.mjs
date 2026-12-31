@@ -47,8 +47,8 @@ const MAX_CHANGED = 3;
 // How often one round reads the cloud again because it changed while sync was sending.
 const MAX_CLOUD_READS = 3;
 const HOUR_MS = 60 * 60_000;
-// Two looks this far apart must say that the synced folder is locked before its copies go. A manager often restricts a
-// folder first and adds the people after that.
+// Two looks this far apart must say that the synced folder is locked before its copies go. A manager often makes
+// a private space first and adds the people after that.
 const LOCKED_MS = 15 * 60_000;
 
 // These notes can go away by themselves. The round is not complete while there is one.
@@ -77,9 +77,8 @@ const SHARED = {
 	not_personal: "it is not in your personal organization, so other people can be invited",
 	public_link: "a file in it has a public link",
 	restricted_folder:
-		"it has a restricted folder. One in the Trash counts too: restore it and open it for everyone, or delete it for " +
-		"ever. Restoring is safer, because nobody can undo a delete for ever",
-	shared_folder: "a folder or a file in it is shared on its own, with a person, a service account or a plugin",
+		"it has a private space. One in the Trash counts too: use a workspace without private spaces, or delete the space " +
+		"for ever. Nobody can undo a delete for ever",
 };
 
 function is_state_folder(folder) {
@@ -1115,7 +1114,7 @@ export async function sync_folder({
 		}
 		const all = stops.get("all");
 		if (all?.code === "shared") {
-			const why = SHARED[all.reason] ?? SHARED.shared_folder;
+			const why = SHARED[all.reason] ?? "another person can open something in it";
 			messages.push(
 				"Sync sends your changes only while no other person can open the workspace. Now " + why + ".",
 				sent > 0 ? "Sync stopped sending. Changes sent before that: " + sent + "." : "Nothing was sent.",

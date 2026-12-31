@@ -43,7 +43,7 @@ To create a file only when it is missing, send `overwrite: "fail"`: `call files/
 
 ## Save into the same folder again and again
 
-A save by path makes the folders that are missing. So think of a script that saves `/salaries/report.md` every night, and somebody renames, moves or deletes the folder `/salaries`. The next night the script makes a new folder `/salaries`, and it gets no error. If the old folder was restricted, the new one is not: it has the access of the folder above it. **People who could not open the old folder can read the new files.**
+A save by path makes the folders that are missing. So think of a script that saves `/salaries/report.md` every night, and somebody renames, moves or deletes the folder `/salaries`. The next night the script makes a new folder `/salaries`, and it gets no error. If the old folder was a private space, the new one is not: everyone in the workspace can open it. **People who could not open the old folder can read the new files.**
 
 For a script that saves again and again, send the id of the folder, or use a service account key that may write only in this folder.
 
@@ -59,7 +59,7 @@ For a script that saves again and again, send the id of the folder, or use a ser
 - A file directly in `/` has no folder id. Leave the field out.
 - `upload`, `touch`, and `mv` or `cp` with `--parents` do not send ids. For a script that runs again and again, use `write` or the API routes, and leave out `--parents`: then a missing folder is refused.
 
-**The key of a service account:** make a service account, share only this folder with it, and make a key for it. After a rename, a save to the old path is refused with 403.
+**The key of a service account:** make a service account, add it to this private space only, and make a key for it. After a rename, a save to the old path is refused with 403.
 
 ## Save only while nobody else can open the workspace
 
@@ -71,12 +71,11 @@ When it refuses, nothing is changed. The answer is 409 `shared` with a `reason`:
 | --- | --- | --- |
 | `not_personal` | The workspace is not in your personal organization, so other people can be invited | Use a key from a workspace of your personal organization |
 | `public_link` | A file in the workspace has a public link | Turn the link off |
-| `restricted_folder` | The workspace has a restricted folder, maybe in the Trash | Open it to the workspace, or delete it permanently |
-| `shared_folder` | The item, or a folder above it, is shared on its own, for example with a service account or a plugin | Stop sharing it |
+| `restricted_folder` | The workspace has a private space, maybe in the Trash | Use a workspace without private spaces, or delete the space permanently |
 
 - The answer never says which file or folder it is.
-- 409 `not_ready` or `move_busy`: an access change or a move is running in the workspace. Wait a few seconds and send it again.
-- `files/write-many` answers 200 and lists each refused file in `errors`, with its `reason`. `files/move` and `files/delete` list an item that is shared on its own in `refused`, with `errorCode: "shared"` and no `reason`. The other reasons refuse the whole request.
+- 409 `not_ready` or `move_busy`: a folder above is moving to the Trash, or a move is running in the workspace. Wait a few seconds and send it again.
+- `files/write-many` answers 200 and lists each refused file in `errors`, with its `reason`. `files/move` and `files/delete` refuse the whole request. If the workspace gets a private space or a public link while their job runs, the job lists the item in `refused`, with `errorCode: "shared"` and no `reason`.
 - A Move checks again when saving. A delete checks again for each named item. Items already in Trash stay there.
 - A plugin or a service account with access to the **whole** workspace does not count: you gave it this right.
 - A later share can show a saved file. A protected upload stays private until completion.
@@ -126,11 +125,11 @@ List the children of a folder, or everything below it.
 - Order: without `recursive`, direct children in name order, or reverse name order with `order: "desc"`. A cursor works only with the order it was made for. With `recursive: true`, path order.
 - Success: `{ items, cursor, isDone }`. Items have `path`, `name`, `kind`, `nodeId`, `contentType`, `updatedAt`, `status`, `size`, `locked`, `readOnly`, `contentVersion`, `restricted`, and `parentNodeId`. A file's status is `pending` until its upload is confirmed, then `ready`. Folders and locked items have `status: null`. Missing sizes are `null`. `readOnly` is the item's own flag, or `null` for a locked item. A parent's true flag does not make its child's field true.
 - Versions: `contentVersion` changes each time the saved bytes of a file change, and stays the same after a rename or a move. It can also change while the bytes stay the same. Compare it only with an older value of the same `nodeId`, and only for equality. It is not a checksum. It is also not the `revision` of `read` and `write`: do not send it as `expectedRevision`. It is `null` for folders, locked items, and `pending` files.
-- Folders: `restricted` is `true` for a folder with its own access list, `false` for a folder without one, and `null` for files and locked items. A folder with `false` can still be inside a restricted folder.
+- Folders: `restricted` is `true` for the top folder of a private space, `false` for every other folder, and `null` for files and locked items. A folder with `false` can still be inside a private space.
 - Parent: `parentNodeId` is the ID of the folder that holds the item, or `null` at the top of the workspace. While a Trash or sharing job runs, that folder can be missing from the list.
 - Pages: keep every other field unchanged while you follow `cursor`. Stop when `isDone` is `true`; the last page has `cursor: null`. A short page is not the end. Move and Rename can change what appears ahead of the cursor. An invalid cursor, a change of caller or root, or a recursive folder that is no longer safe to enter can end a listing. Report the partial result. A 503 `listing_busy` can be retried with the same cursor. Do not inspect or edit the sealed cursor.
 - Filters: `extension: "md"` selects one extension. For type families, use `recursive: true` and 1 to 8 `contentTypePrefixes`, with no extension. Values are whole families such as `image/` or exact types such as `image/png`; `image/p` is an exact type, not a prefix search. Filters use indexes. Narrowing the output does not open locked folders.
-- Locked items: list a readable folder to see its locked children. A locked row gives file facts, not content or custom fields. Recursive reads show a locked folder once and never enter it. A guest with an exact folder share may get 403 for `/`; list the shared path instead.
+- Locked items: list a readable folder to see its locked children. A locked row gives file facts, not content or custom fields. Recursive reads show a locked folder once and never enter it. A guest may get 403 for `/`; list the path of their space instead.
 - Errors are JSON with `message` and `errorCode`. Missing folder or folder in Trash: 404 `not_found` (`Folder not found: <path>`). Locked folder or file, or any path below a locked folder: 403 `permission_denied` (`Permission denied: <path>`), also for a missing name below it. Readable file passed as a folder, or a bad body: 400 `invalid_input` (`Path must point to a folder: <path>`). Bad cursor: 400 `invalid_cursor`. A bad key: 401 `unauthenticated`. Too many requests: 429 `rate_limited`. Repeated changes during a page: 503 `listing_busy`.
 
 ## Check paths (`files/stat`)
@@ -273,7 +272,7 @@ Move, rename, or copy, like `mv` and `cp -r`.
 - The folder above a new `to` path must exist: 409 otherwise. Make it with `mkdir` first. A file in the way is 409 too, a Read-only `to` or folder above is 409 `read_only`, and a locked `to` or folder above is 403. A new name must be clean, like in `write` and `upload-urls`: 400 says the name to use instead. A protected Move stops if a new name would change spelling. For example, use `README.md`. Ordinary Move and Copy can turn a free `readme.md` into `README.md`. An existing literal name keeps its spelling.
 - A missing or locked `from` path is refused alone, like in `delete`, and the rest goes on. When nothing is left, `jobId` is `null`.
 - `onConflict` says what happens when a file is already at the destination: `error` (the default for `move`) stops the job. Items already saved stay in place. `replace` (the default for `copy`) replaces that file, and `skip` keeps it. A copied folder merges into a folder of the same name. Moving a folder onto an existing folder is an error, or is skipped with `skip`.
-- A move never makes an item public. A move into, out of, or between restricted folders needs `files:permissions` because each restricted folder has its own access list. Write access is enough to move into a folder with added people when the restricted area stays the same. If the key lacks a required scope, the job lists that item in `refused` and moves the other items.
+- A move never makes an item public. A move into, out of, or between private spaces needs `files:permissions`, because each space has its own members. If the key lacks a required scope, the job lists that item in `refused` and moves the other items.
 - Success: `{ jobId, isDone, refused: [{ path, message, errorCode }] }`. The job goes on in the background; read it with `jobs/get`.
 - The same key, `requestId` and body return the original `jobId` only while the job record exists. Changing the body gives 409. If no job started, the server saved no record. If unsure, check the source, destination and Trash first. A repeat can move a replacement or overwrite a file.
 - A person runs one move or copy at a time per workspace, including ones started in the app: a second one is 409 until the first ends.
@@ -348,7 +347,7 @@ Turn the Public flag of a file on or off. A public image or video file can show 
 - Body: `{ nodeId, public }`, where `public` is a boolean. Success: `{ nodeId, public }`.
 - It needs `files:publish` and a personal key. Only files have the flag; a folder gets 400. It never opens the file by ID.
 - Both On and Off need edit permission on the file, and On also needs read. A scope alone is insufficient.
-- A move into another restricted area, a restrict, or an unrestrict turns the flag off. A copy starts off.
+- A move into another space turns the flag off. A copy starts off.
 - Repeating the current value changes nothing.
 - Errors: 400: bad body, or a folder. 401: the key or its membership is unavailable. 404: missing, in Trash, or not editable by the key's user, or not readable for On. 409 (turning on only): the item is being moved, or an access change of the item or a folder above is still running; retry later. 429: too many Sharing changes; wait `retryAfterMs`. 403: other refusals.
 - There is no public API to turn "Anyone with the link" share links on or off or retrieve their link tokens. That is separate from `public/set`.
