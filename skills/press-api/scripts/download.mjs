@@ -161,16 +161,17 @@ export function open_source({ origin, source, post, record, report }) {
 		}
 	}
 
-	async function root_item(workspaceId) {
+	async function root_item(workspaceId, top = source) {
 		if (source === "/") return { nodeId: workspaceId, kind: "folder" };
-		const stat = (await request("files/stat", { paths: [source] }))?.items?.[0];
+		const paths = top === source ? [source] : [source, top];
+		const [stat, folder] = (await request("files/stat", { paths }))?.items ?? [];
 		if (!stat) throw failure("files/stat", "invalid_response", "Incomplete answer about the source.");
 		if (stat?.status === "denied" || stat?.item?.locked)
 			throw failure("files/stat", "permission_denied", "Source is locked.", 403);
 		if (stat.status !== "found" || !["file", "folder"].includes(stat.item?.kind) || !stat.item.nodeId) {
 			throw failure("files/stat", "missing_folder", "Source was removed or is unavailable.");
 		}
-		return stat.item;
+		return { ...stat.item, inPrivateSpace: (top === source ? stat : folder)?.item?.restricted === true };
 	}
 
 	async function root_id(workspaceId) {

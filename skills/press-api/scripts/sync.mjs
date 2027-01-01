@@ -170,6 +170,7 @@ export async function sync_folder({
 	let request;
 	let selectedFile;
 	let firstItem;
+	let sourceIsPrivate;
 	let connecting = false;
 	let close;
 	let state;
@@ -332,24 +333,21 @@ export async function sync_folder({
 			throw problem("wrong_key", "A two-way sync needs a personal key, not the key of a service account.");
 		}
 		let rootError = null;
-		firstItem = await client.root_item(caller.workspaceId).catch((error) => {
+		// Only the top folder says whether the source is inside a private space.
+		const top = "/" + source.split("/")[1];
+		firstItem = await client.root_item(caller.workspaceId, top).catch((error) => {
 			if (!saved) throw error;
 			rootError = error;
 			return null;
 		});
-		if (isTwoWay && firstItem && source !== "/") {
-			// Private spaces are only at the top of a workspace. Never read one here: the synced folder can move out of it
-			// later, and then a copy of a private text would go to an open folder.
-			const top = "/" + source.split("/")[1];
-			const item = top === source ? firstItem : (await request("files/stat", { paths: [top] }))?.items?.[0]?.item;
-			if (item?.restricted) {
-				throw problem(
-					"private_space",
-					JSON.stringify(top) +
-						" is a private space. A two-way sync does not read private spaces, because their texts could go to an open " +
-						"folder. Nothing was changed. Use a one-way sync: leave out --two-way and choose an unused path with --to.",
-				);
-			}
+		sourceIsPrivate = firstItem?.inPrivateSpace === true;
+		if (isTwoWay && sourceIsPrivate) {
+			throw problem(
+				"private_space",
+				JSON.stringify(top) +
+					" is a private space. A two-way sync does not read private spaces, because their texts could go to an open " +
+					"folder. Nothing was changed. Use a one-way sync: leave out --two-way and choose an unused path with --to.",
+			);
 		}
 		const identity = { ...caller, rootId: firstItem?.nodeId ?? saved.identity.rootId };
 		if (!saved && firstItem.kind === "file") selectedFile = path.basename(destination);
@@ -589,6 +587,13 @@ export async function sync_folder({
 		const names = [];
 		for (let item = state.cloud.get(id); item; item = state.cloud.get(item.parentId)) names.unshift(item.name);
 		return names.join("/");
+	}
+
+	function in_private_space(id) {
+		for (let item = state.cloud.get(id); item; item = state.cloud.get(item.parentId)) {
+			if (item.restricted) return true;
+		}
+		return sourceIsPrivate;
 	}
 
 	/**
@@ -838,6 +843,9 @@ export async function sync_folder({
 						if (settings.twoWay && location.inPrivateSpace) {
 							throw problem("private_space", "A file is now in a private space. Two-way sync stopped.");
 						}
+						if (location.inPrivateSpace !== in_private_space(action.id)) {
+							throw problem("source_changed", "The space at this path changed during sync.");
+						}
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
@@ -845,7 +853,7 @@ export async function sync_folder({
 						downloads.set(action.id, { ...saved, version: link.contentVersion, revision, syncedPath });
 						report.bytes += saved.size;
 					} catch (cause) {
-						if (cause.code === "old_server" || cause.code === "private_space") throw cause;
+						if (["old_server", "private_space", "source_changed"].includes(cause.code)) throw cause;
 						// Four downloads can wait at the same time. Count this time once.
 						if (cause.waitedMs) {
 							const now = Date.now();
@@ -1090,7 +1098,8 @@ export async function sync_folder({
 				await check_trash(actions.slice(index, index + BATCH_SIZE));
 				return isRight;
 			}
-			if (needs_bytes(action) && !is_left(action)) {
+			// Use the rest of the batch, but refresh the list before asking for a moved file again.
+			if (!isCloudOld && needs_bytes(action) && !is_left(action)) {
 				await download(next_batch(actions.slice(index).filter((each) => needs_bytes(each) && !is_left(each))));
 			}
 			// Its download failed, or it was too big for this batch and comes in the next plan.

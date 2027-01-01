@@ -323,7 +323,7 @@ For a whole folder, use the [resumable download command](download.md).
 Get temporary download links by node ID.
 
 - Send `{ fileNodeIds, expiresInSeconds?, download?, savedOnly?, includeRevision? }`. Send at most 20 IDs to avoid clipping.
-- With `savedOnly: true` and list access, an API key gets `savedLocation: { path, inPrivateSpace }` from the same read as the file bytes. Both sync modes need a server that returns this field. If the path changed since listing, sync lists again before downloading. Two-way sync also stops if that path became private. A move after the server selected the bytes may appear on the next sync.
+- With `savedOnly: true` and list access, an API key gets `savedLocation: { path, inPrivateSpace }` from the same read as the saved asset. Sync 1.16.0 needs a server that returns this field. Both modes list again if the path changed and stop if the same path changed between General and a private space. One-way sync can still read a private space selected from the start. A move after the server selected the bytes may appear on the next sync.
 - For two-way sync use a personal key with list, download and write access. Set `savedOnly` and `includeRevision` to true. Keep `revision` and `revisionPath` together with the downloaded copy. A move can change the path after listing. If either field is missing, keep the file out of automatic deletes.
 - Success: `items`, `errors`, and `truncated`. Each item has its authorized URL and file facts. Maximum URL life is 900 seconds. `download: true` asks for attachment download.
 - Without `savedOnly`, the server first saves text that somebody is typing, and that makes a new version. `savedOnly: true` gives the last saved bytes and changes nothing. Use it for a copy that you refresh often.
