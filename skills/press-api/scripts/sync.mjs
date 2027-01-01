@@ -822,8 +822,12 @@ export async function sync_folder({
 							throw failure("sign", "invalid_response", "Incomplete download link.");
 						}
 						const syncedPath = selectedFile ? source : (source === "/" ? "/" : source + "/") + cloud_path(action.id);
+						const location = link.savedLocation;
+						if (typeof location?.path !== "string" || typeof location.inPrivateSpace !== "boolean") {
+							throw failure("sign", "old_server", "Update the server before syncing. It did not confirm the file location.");
+						}
 						// The file moved after the list. Its new folder can be a private space, so never load it for the old place.
-						if (link.revisionPath && link.revisionPath !== syncedPath) {
+						if (location.path !== syncedPath) {
 							isCloudOld = true;
 							if (movedIds.has(action.id)) {
 								leave(action, problem("changed", "The file moved again during sync."), "not-downloaded");
@@ -831,13 +835,17 @@ export async function sync_folder({
 							movedIds.add(action.id);
 							continue;
 						}
+						if (settings.twoWay && location.inPrivateSpace) {
+							throw problem("private_space", "A file is now in a private space. Two-way sync stopped.");
+						}
 						const save = (_item, chunks, size) => save_download(place, chunks, size);
 						const idleMs = place.waitMs > 0 ? SILENT_MS : SHORT_SILENT_MS;
 						const saved = await transfer(origin, link, action, { save }, idleMs);
-						const revision = link.revisionPath ? link.revision : undefined;
+						const revision = link.revisionPath === syncedPath ? link.revision : undefined;
 						downloads.set(action.id, { ...saved, version: link.contentVersion, revision, syncedPath });
 						report.bytes += saved.size;
 					} catch (cause) {
+						if (cause.code === "old_server" || cause.code === "private_space") throw cause;
 						// Four downloads can wait at the same time. Count this time once.
 						if (cause.waitedMs) {
 							const now = Date.now();
